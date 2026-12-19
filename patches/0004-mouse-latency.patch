@@ -1,0 +1,183 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 19 Dec 2026 14:42:47 +0000
+Subject: [PATCH] mouse latency
+
+
+diff --git a/app/src/main/java/com/atharok/btremote/common/utils/Constants.kt b/app/src/main/java/com/atharok/btremote/common/utils/Constants.kt
+index 03fdb45..1df9072 100644
+--- a/app/src/main/java/com/atharok/btremote/common/utils/Constants.kt
++++ b/app/src/main/java/com/atharok/btremote/common/utils/Constants.kt
+@@ -24,2 +24,5 @@ const val DEFAULT_MOUSE_SPEED: Float = 1f
+ const val DEFAULT_MOUSE_SCROLL_SPEED: Float = 1f
++// Extra gain per px/ms of finger velocity on the touchpad, and its upper bound.
++const val MOUSE_ACCELERATION: Float = 0.8f
++const val MOUSE_ACCELERATION_MAX: Float = 4f
+ const val DEFAULT_SHOULD_INVERT_MOUSE_SCROLLING_DIRECTION: Boolean = false
+diff --git a/app/src/main/java/com/atharok/btremote/data/bluetooth/BluetoothHidCore.kt b/app/src/main/java/com/atharok/btremote/data/bluetooth/BluetoothHidCore.kt
+index 2e2ec96..f689d69 100644
+--- a/app/src/main/java/com/atharok/btremote/data/bluetooth/BluetoothHidCore.kt
++++ b/app/src/main/java/com/atharok/btremote/data/bluetooth/BluetoothHidCore.kt
+@@ -5,2 +5,3 @@ import android.bluetooth.BluetoothDevice
+ import android.bluetooth.BluetoothHidDevice
++import android.bluetooth.BluetoothHidDeviceAppQosSettings
+ import android.bluetooth.BluetoothHidDeviceAppSdpSettings
+@@ -58,2 +59,14 @@ class BluetoothHidCore(
+ 
++    // Without QoS settings the link runs best-effort and the host may poll it rarely (or let it
++    // fall into sniff mode), which delays every report. Ask for a guaranteed ~11 ms latency on
++    // the device -> host channel, like a regular Bluetooth mouse.
++    private val outQosSettings = BluetoothHidDeviceAppQosSettings(
++        BluetoothHidDeviceAppQosSettings.SERVICE_GUARANTEED,
++        800,    // token rate (bytes/s)
++        9,      // token bucket size (bytes)
++        0,      // peak bandwidth (0 = unspecified)
++        11250,  // latency (us)
++        BluetoothHidDeviceAppQosSettings.MAX // delay variation
++    )
++
+     // ---- BluetoothProfile.ServiceListener implementation ----
+@@ -66,3 +79,3 @@ class BluetoothHidCore(
+                     if (checkBluetoothConnectPermission(context)) {
+-                        _isBluetoothHidProfileRegistered.value = hidDevice.registerApp(hidSettings, null, null, Runnable::run, callback)
++                        _isBluetoothHidProfileRegistered.value = hidDevice.registerApp(hidSettings, null, outQosSettings, Runnable::run, callback)
+                     }
+diff --git a/app/src/main/java/com/atharok/btremote/presentation/viewmodel/RemoteViewModel.kt b/app/src/main/java/com/atharok/btremote/presentation/viewmodel/RemoteViewModel.kt
+index 538690b..a4fc11c 100644
+--- a/app/src/main/java/com/atharok/btremote/presentation/viewmodel/RemoteViewModel.kt
++++ b/app/src/main/java/com/atharok/btremote/presentation/viewmodel/RemoteViewModel.kt
+@@ -15,3 +15,4 @@ import kotlinx.coroutines.flow.Flow
+ import kotlinx.coroutines.launch
+-import kotlin.math.roundToInt
++import java.util.concurrent.ExecutorService
++import java.util.concurrent.Executors
+ 
+@@ -39,7 +40,60 @@ class RemoteViewModel(
+     // Mouse
++    // Mouse input is accumulated here and sent from a single background thread. Touch events
++    // arrive faster than Bluetooth can deliver reports; sending each one from the UI thread blocks
++    // it and lets a backlog build up in the Bluetooth stack, which shows up as cursor lag.
++    // Instead, all movement that piles up while a report is in flight is merged into the next
++    // report, and the fractional part of each delta is carried over instead of being rounded away.
++    private val mouseLock = Any()
++    private val mouseExecutor: ExecutorService = Executors.newSingleThreadExecutor()
++    private var pendingMouseX = 0f
++    private var pendingMouseY = 0f
++    private var pendingMouseWheel = 0f
++    private val pendingMouseButtons = ArrayDeque<Byte>()
++    private var lastQueuedMouseButtons: Byte = MouseAction.NONE.byte
++    private var currentMouseButtons: Byte = MouseAction.NONE.byte
++    private var isMouseFlushScheduled = false
++
+     val sendMouseReport: (MouseAction, Float, Float, Float) -> Unit = { input, x, y, wheel ->
+-        val xInt = x.roundToInt().coerceIn(-127, 127)
+-        val yInt = y.roundToInt().coerceIn(-127, 127)
+-        val bytes: ByteArray = byteArrayOf(input.byte, xInt.toByte(), yInt.toByte(), wheel.roundToInt().toByte())
+-        sendReport(MOUSE_REPORT_ID, bytes)
++        synchronized(mouseLock) {
++            pendingMouseX += x
++            pendingMouseY += y
++            pendingMouseWheel += wheel
++            // Every button transition is kept, so a quick press + release still sends a click.
++            if (input.byte != lastQueuedMouseButtons) {
++                pendingMouseButtons.addLast(input.byte)
++                lastQueuedMouseButtons = input.byte
++            }
++            if (!isMouseFlushScheduled) {
++                isMouseFlushScheduled = true
++                mouseExecutor.execute { flushMouseReports() }
++            }
++        }
++    }
++
++    private fun flushMouseReports() {
++        while (true) {
++            val bytes: ByteArray
++            synchronized(mouseLock) {
++                // toInt() truncates toward zero, so the remainder (< 1 px) stays pending.
++                val dx = pendingMouseX.toInt().coerceIn(-127, 127)
++                val dy = pendingMouseY.toInt().coerceIn(-127, 127)
++                val dWheel = pendingMouseWheel.toInt().coerceIn(-127, 127)
++                val buttons: Byte? = pendingMouseButtons.removeFirstOrNull()
++                if (dx == 0 && dy == 0 && dWheel == 0 && buttons == null) {
++                    isMouseFlushScheduled = false
++                    return
++                }
++                pendingMouseX -= dx
++                pendingMouseY -= dy
++                pendingMouseWheel -= dWheel
++                if (buttons != null) currentMouseButtons = buttons
++                bytes = byteArrayOf(currentMouseButtons, dx.toByte(), dy.toByte(), dWheel.toByte())
++            }
++            sendReport(MOUSE_REPORT_ID, bytes)
++        }
++    }
++
++    override fun onCleared() {
++        super.onCleared()
++        mouseExecutor.shutdown()
+     }
+diff --git a/app/src/main/java/com/atharok/btremote/ui/views/mouse/MousePad.kt b/app/src/main/java/com/atharok/btremote/ui/views/mouse/MousePad.kt
+index f1b7eb3..37e0d8f 100644
+--- a/app/src/main/java/com/atharok/btremote/ui/views/mouse/MousePad.kt
++++ b/app/src/main/java/com/atharok/btremote/ui/views/mouse/MousePad.kt
+@@ -7,3 +7,5 @@ import androidx.compose.foundation.layout.fillMaxSize
+ import androidx.compose.runtime.Composable
++import androidx.compose.runtime.getValue
+ import androidx.compose.runtime.remember
++import androidx.compose.runtime.rememberUpdatedState
+ import androidx.compose.ui.Modifier
+@@ -15,2 +17,4 @@ import androidx.compose.ui.input.pointer.pointerInput
+ import androidx.compose.ui.input.pointer.positionChange
++import com.atharok.btremote.common.utils.MOUSE_ACCELERATION
++import com.atharok.btremote.common.utils.MOUSE_ACCELERATION_MAX
+ import com.atharok.btremote.common.utils.Ref
+@@ -36,2 +40,10 @@ fun MousePad(
+ 
++    // pointerInput(Unit) is never restarted, so read the settings through State: otherwise the
++    // gesture loop keeps the default values it saw at first composition and ignores the user's.
++    val currentMouseSpeed by rememberUpdatedState(mouseSpeed)
++    val currentScrollSpeed by rememberUpdatedState(scrollSpeed)
++    val currentSendMouseAction by rememberUpdatedState(sendMouseAction)
++    val currentSendMousePosition by rememberUpdatedState(sendMousePosition)
++    val currentSendMouseScroll by rememberUpdatedState(sendMouseScroll)
++
+     DefaultElevatedCard(
+@@ -51,5 +63,5 @@ fun MousePad(
+                             doMove(
+-                                mouseSpeed = mouseSpeed,
++                                mouseSpeed = currentMouseSpeed,
+                                 inputChanges = inputChanges,
+-                                sendMousePosition = sendMousePosition
++                                sendMousePosition = currentSendMousePosition
+                             )
+@@ -64,3 +76,3 @@ fun MousePad(
+                                 onTapAccumulatedDriftChange = { tapAccumulatedDrift.value = it },
+-                                sendMouseAction = sendMouseAction
++                                sendMouseAction = currentSendMouseAction
+                             )
+@@ -69,5 +81,5 @@ fun MousePad(
+                                 inputChanges = inputChanges,
+-                                scrollSpeed = scrollSpeed,
++                                scrollSpeed = currentScrollSpeed,
+                                 scrollAccumulator = scrollAccumulator,
+-                                sendMouseScroll = sendMouseScroll
++                                sendMouseScroll = currentSendMouseScroll
+                             )
+@@ -91,4 +103,14 @@ private fun doMove(
+     if(inputChanges.size != 1) return
+-    val delta: Offset = inputChanges.first().positionChange()
+-    sendMousePosition(delta.x * mouseSpeed, delta.y * mouseSpeed)
++    val change = inputChanges.first()
++    val delta: Offset = change.positionChange()
++    if (delta == Offset.Zero) return
++
++    // Pointer acceleration: slow, precise movements stay 1:1, fast flicks travel further, so the
++    // cursor can cross a large screen without lifting the finger several times.
++    val elapsedMillis = (change.uptimeMillis - change.previousUptimeMillis).coerceAtLeast(1L)
++    val velocity = delta.getDistance() / elapsedMillis // px per ms
++    val acceleration = (1f + MOUSE_ACCELERATION * velocity).coerceAtMost(MOUSE_ACCELERATION_MAX)
++
++    val factor = mouseSpeed * acceleration
++    sendMousePosition(delta.x * factor, delta.y * factor)
+ }
