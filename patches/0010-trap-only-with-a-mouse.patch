@@ -1,0 +1,119 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: holi <oliver@hinzmann.xyz>
+Date: Sat, 19 Dec 2026 21:15:50 +0100
+Subject: [PATCH] trap only with a mouse
+
+
+diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt b/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
+index 8b2b5e6..76b96bf 100644
+--- a/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
++++ b/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
+@@ -20,6 +20,7 @@ import com.atharok.btremote.ui.views.mouse.MouseTrapSettingsStore
+ import com.atharok.btremote.ui.views.mouse.TrapInputView
+ import com.atharok.btremote.ui.views.mouse.TrapKeyDetector
+ import com.atharok.btremote.ui.views.mouse.TrappedMouseReporter
++import com.atharok.btremote.ui.views.mouse.checkMouseConnected
+ import com.atharok.btremote.ui.views.mouse.showTrapToast
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.Dispatchers
+@@ -75,7 +76,7 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+     }
+ 
+     private fun trap() {
+-        if (trapView != null || !isHostConnected) return
++        if (trapView != null || !isHostConnected || !checkMouseConnected(this)) return
+ 
+         val view = TrapInputView(
+             context = this,
+diff --git a/app/src/main/java/com/atharok/btremote/ui/screens/MouseTrapScreen.kt b/app/src/main/java/com/atharok/btremote/ui/screens/MouseTrapScreen.kt
+index 464ae3b..8fb8e83 100644
+--- a/app/src/main/java/com/atharok/btremote/ui/screens/MouseTrapScreen.kt
++++ b/app/src/main/java/com/atharok/btremote/ui/screens/MouseTrapScreen.kt
+@@ -63,6 +63,7 @@ import com.atharok.btremote.ui.views.mouse.HidKeyCodes
+ import com.atharok.btremote.ui.views.mouse.MouseTrap
+ import com.atharok.btremote.ui.views.mouse.MouseTrapSettings
+ import com.atharok.btremote.ui.views.mouse.MouseTrapSettingsStore
++import com.atharok.btremote.ui.views.mouse.checkMouseConnected
+ import org.koin.androidx.compose.koinViewModel
+ import kotlin.math.roundToInt
+ 
+@@ -129,7 +130,7 @@ fun MouseTrapScreen(
+         ) {
+             TrapCard(
+                 trapKeyName = HidKeyCodes.name(settings.trapKeyId, joinModifierSides = true),
+-                onTrap = { isTrapped = true }
++                onTrap = { if (checkMouseConnected(context)) isTrapped = true }
+             )
+ 
+             // ---- Trap everywhere ----
+diff --git a/app/src/main/java/com/atharok/btremote/ui/views/mouse/MouseTrap.kt b/app/src/main/java/com/atharok/btremote/ui/views/mouse/MouseTrap.kt
+index 3a64feb..c0f03e3 100644
+--- a/app/src/main/java/com/atharok/btremote/ui/views/mouse/MouseTrap.kt
++++ b/app/src/main/java/com/atharok/btremote/ui/views/mouse/MouseTrap.kt
+@@ -2,6 +2,7 @@ package com.atharok.btremote.ui.views.mouse
+ 
+ import android.annotation.SuppressLint
+ import android.content.Context
++import android.hardware.input.InputManager
+ import android.os.Build
+ import android.view.InputDevice
+ import android.view.KeyEvent
+@@ -69,7 +70,7 @@ fun MouseTrap(
+     MouseTrapHandler(
+         isTrapped = isTrapped,
+         onTrappedChange = { trapped ->
+-            if (trapped != isTrapped) {
++            if (trapped != isTrapped && (!trapped || checkMouseConnected(context))) {
+                 onTrappedChange(trapped)
+                 showTrapToast(context, trapped, settings)
+             }
+@@ -156,6 +157,25 @@ fun MouseTrapHandler(
+     }
+ }
+ 
++/** Whether a mouse (or another pointing device, like a touchpad) is attached to the phone. */
++fun isMouseConnected(context: Context): Boolean {
++    val inputManager = context.getSystemService(InputManager::class.java) ?: return false
++    return inputManager.inputDeviceIds.any { id ->
++        val device = inputManager.getInputDevice(id) ?: return@any false
++        !device.isVirtual && (
++            device.supportsSource(InputDevice.SOURCE_MOUSE) ||
++                device.supportsSource(InputDevice.SOURCE_TOUCHPAD)
++            )
++    }
++}
++
++/** Returns whether a mouse is attached; if not, says so, because there is nothing to trap. */
++fun checkMouseConnected(context: Context): Boolean {
++    if (isMouseConnected(context)) return true
++    Toast.makeText(context, R.string.mouse_trap_no_mouse, Toast.LENGTH_SHORT).show()
++    return false
++}
++
+ fun showTrapToast(context: Context, trapped: Boolean, settings: MouseTrapSettings) {
+     Toast.makeText(
+         context,
+diff --git a/app/src/main/res/values-de/strings.xml b/app/src/main/res/values-de/strings.xml
+index 2b503d3..acc9fc5 100644
+--- a/app/src/main/res/values-de/strings.xml
++++ b/app/src/main/res/values-de/strings.xml
+@@ -227,6 +227,7 @@
+     <string name="mouse_trap_description">Schließ eine Maus und eine Tastatur ans Handy an. Solange sie gefangen sind, gehen alle Eingaben an das verbundene Gerät. %1$s fängt sie und gibt sie wieder frei.</string>
+     <string name="mouse_trap_start">Maus und Tastatur fangen</string>
+     <string name="mouse_trap_captured">Maus und Tastatur gefangen. %1$s drücken zum Freigeben.</string>
++    <string name="mouse_trap_no_mouse">Keine Maus am Handy angeschlossen</string>
+     <string name="mouse_trap_released">Maus und Tastatur freigegeben</string>
+     <string name="mouse_trap_trap_key">Fangtaste</string>
+     <string name="mouse_trap_trap_key_description">Fängt Maus und Tastatur und gibt sie frei</string>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 70ac499..cc3c37c 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -336,6 +336,7 @@
+     <string name="mouse_trap_description">Connect a mouse and keyboard to the phone. While they are trapped, all their input goes to the connected device. Press %1$s to trap and release them.</string>
+     <string name="mouse_trap_start">Trap mouse and keyboard</string>
+     <string name="mouse_trap_captured">Mouse and keyboard captured. Press %1$s to release them.</string>
++    <string name="mouse_trap_no_mouse">No mouse attached to the phone</string>
+     <string name="mouse_trap_released">Mouse and keyboard released</string>
+     <string name="mouse_trap_trap_key">Trap key</string>
+     <string name="mouse_trap_trap_key_description">Traps and releases mouse and keyboard</string>
