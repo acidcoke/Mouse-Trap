@@ -1,0 +1,232 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: holi <oliver@hinzmann.xyz>
+Date: Sat, 19 Dec 2026 21:04:24 +0100
+Subject: [PATCH] background service
+
+
+diff --git a/app/src/main/java/com/atharok/btremote/presentation/activities/MainActivity.kt b/app/src/main/java/com/atharok/btremote/presentation/activities/MainActivity.kt
+index 2f59f49..79f5497 100644
+--- a/app/src/main/java/com/atharok/btremote/presentation/activities/MainActivity.kt
++++ b/app/src/main/java/com/atharok/btremote/presentation/activities/MainActivity.kt
+@@ -4,7 +4,10 @@ import android.os.Bundle
+ import androidx.activity.ComponentActivity
+ import androidx.activity.compose.setContent
+ import androidx.activity.enableEdgeToEdge
++import androidx.lifecycle.lifecycleScope
++import com.atharok.btremote.presentation.services.BluetoothHidService
+ import com.atharok.btremote.ui.app.BtRemoteApp
++import kotlinx.coroutines.launch
+ 
+ class MainActivity : ComponentActivity() {
+     override fun onCreate(savedInstanceState: Bundle?) {
+@@ -13,5 +16,12 @@ class MainActivity : ComponentActivity() {
+         setContent {
+             BtRemoteApp()
+         }
++
++        // Quitting from the notification also closes the app, even in the background.
++        lifecycleScope.launch {
++            BluetoothHidService.quitRequests.collect {
++                finishAndRemoveTask()
++            }
++        }
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/BluetoothHidService.kt b/app/src/main/java/com/atharok/btremote/presentation/services/BluetoothHidService.kt
+index 7649c06..302fb72 100644
+--- a/app/src/main/java/com/atharok/btremote/presentation/services/BluetoothHidService.kt
++++ b/app/src/main/java/com/atharok/btremote/presentation/services/BluetoothHidService.kt
+@@ -29,6 +29,7 @@ import com.atharok.btremote.presentation.services.NotificationBroadcastReceiver.
+ import com.atharok.btremote.presentation.services.NotificationBroadcastReceiver.Companion.ACTION_MULTIMEDIA_PLAY_PAUSE
+ import com.atharok.btremote.presentation.services.NotificationBroadcastReceiver.Companion.ACTION_MULTIMEDIA_PREVIOUS
+ import com.atharok.btremote.presentation.services.NotificationBroadcastReceiver.Companion.ACTION_PICK
++import com.atharok.btremote.presentation.services.NotificationBroadcastReceiver.Companion.ACTION_QUIT
+ import com.atharok.btremote.presentation.services.NotificationBroadcastReceiver.Companion.ACTION_RIGHT
+ import com.atharok.btremote.presentation.services.NotificationBroadcastReceiver.Companion.ACTION_UP
+ import com.atharok.btremote.presentation.services.NotificationBroadcastReceiver.Companion.ACTION_VOLUME_DOWN
+@@ -36,6 +37,8 @@ import com.atharok.btremote.presentation.services.NotificationBroadcastReceiver.
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.Job
++import kotlinx.coroutines.flow.MutableSharedFlow
++import kotlinx.coroutines.flow.SharedFlow
+ import kotlinx.coroutines.flow.first
+ import kotlinx.coroutines.launch
+ import org.koin.android.ext.android.inject
+@@ -125,6 +128,7 @@ class BluetoothHidService : Service() {
+                     createOpenApplicationPendingIntent()
+                 ).build()
+             )
++            addAction(createQuitAction())
+             setPriority(NotificationCompat.PRIORITY_MIN)
+             setVibrate(longArrayOf(0))
+         }.build()
+@@ -159,6 +163,7 @@ class BluetoothHidService : Service() {
+                     createPendingIntent(ACTION_DISCONNECT)
+                 ).build()
+             )
++            addAction(createQuitAction())
+             setPriority(NotificationCompat.PRIORITY_MIN)
+             setVibrate(longArrayOf(0))
+         }.build()
+@@ -188,6 +193,14 @@ class BluetoothHidService : Service() {
+         }
+     }
+ 
++    private fun createQuitAction(): NotificationCompat.Action {
++        return NotificationCompat.Action.Builder(
++            R.drawable.round_close_24,
++            getString(R.string.quit),
++            createPendingIntent(ACTION_QUIT)
++        ).build()
++    }
++
+     private fun createPendingIntent(action: String): PendingIntent {
+         val intent = Intent(this, NotificationBroadcastReceiver::class.java).apply {
+             this.setAction(action)
+@@ -215,6 +228,15 @@ class BluetoothHidService : Service() {
+     }
+ 
+     companion object {
++        private val _quitRequests = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
++
++        /** Emits when the user quits the app from the notification. */
++        val quitRequests: SharedFlow<Unit> = _quitRequests
++
++        fun requestQuit() {
++            _quitRequests.tryEmit(Unit)
++        }
++
+         fun start(context: Context) {
+             val serviceIntent = Intent(context, BluetoothHidService::class.java)
+             context.startForegroundService(serviceIntent)
+diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/NotificationBroadcastReceiver.kt b/app/src/main/java/com/atharok/btremote/presentation/services/NotificationBroadcastReceiver.kt
+index 2716414..acb1f39 100644
+--- a/app/src/main/java/com/atharok/btremote/presentation/services/NotificationBroadcastReceiver.kt
++++ b/app/src/main/java/com/atharok/btremote/presentation/services/NotificationBroadcastReceiver.kt
+@@ -27,6 +27,7 @@ class NotificationBroadcastReceiver: BroadcastReceiver(), KoinComponent {
+         const val ACTION_BACK = "action_back"
+         const val ACTION_HOME = "action_home"
+         const val ACTION_DISCONNECT = "action_disconnect"
++        const val ACTION_QUIT = "action_quit"
+     }
+ 
+     override fun onReceive(context: Context?, intent: Intent?) {
+@@ -49,6 +50,11 @@ class NotificationBroadcastReceiver: BroadcastReceiver(), KoinComponent {
+                 val serviceIntent = Intent(context, BluetoothHidService::class.java)
+                 context?.stopService(serviceIntent)*/
+             }
++            ACTION_QUIT -> {
++                // Close the app first, so it doesn't start the service again.
++                BluetoothHidService.requestQuit()
++                context?.let { BluetoothHidService.stop(it) }
++            }
+         }
+     }
+ 
+diff --git a/app/src/main/java/com/atharok/btremote/ui/app/BtRemoteApp.kt b/app/src/main/java/com/atharok/btremote/ui/app/BtRemoteApp.kt
+index 8e1a84d..bd3c1cc 100644
+--- a/app/src/main/java/com/atharok/btremote/ui/app/BtRemoteApp.kt
++++ b/app/src/main/java/com/atharok/btremote/ui/app/BtRemoteApp.kt
+@@ -17,7 +17,6 @@ import androidx.compose.runtime.remember
+ import androidx.compose.runtime.setValue
+ import androidx.compose.ui.Modifier
+ import androidx.compose.ui.platform.LocalContext
+-import androidx.lifecycle.Lifecycle
+ import androidx.lifecycle.compose.collectAsStateWithLifecycle
+ import androidx.navigation.NavHostController
+ import androidx.navigation.compose.rememberNavController
+@@ -30,7 +29,6 @@ import com.atharok.btremote.domain.entities.settings.AppearanceSettings
+ import com.atharok.btremote.presentation.services.BluetoothHidService
+ import com.atharok.btremote.presentation.viewmodel.AppScopeViewModel
+ import com.atharok.btremote.ui.components.CheckBluetoothStateChanged
+-import com.atharok.btremote.ui.components.OnLifecycleEvent
+ import com.atharok.btremote.ui.navigation.AppNavDestination
+ import com.atharok.btremote.ui.navigation.AppNavHost
+ import com.atharok.btremote.ui.navigation.navigateTo
+@@ -235,22 +233,6 @@ fun BtRemoteApp(
+                     },
+                     modifier = Modifier.windowInsetsPadding(WindowInsets.displayCutout.exclude(WindowInsets.systemBars))
+                 )
+-
+-                // ---- Lifecycle ----
+-
+-                OnLifecycleEvent { _, event ->
+-                    // If the app goes into the background
+-                    // A configuration change (e.g. a Bluetooth keyboard connecting) recreates the
+-                    // activity: keep the service running, or the HID app gets unregistered.
+-                    if(event == Lifecycle.Event.ON_STOP && context.getActivity()?.isChangingConfigurations != true) {
+-                        // If we are in the device selection view
+-                        if(navController.currentDestination?.route == AppNavDestination.DeviceSelectionDestination.route) {
+-                            if(isBluetoothServiceRunning) {
+-                                BluetoothHidService.stop(context)
+-                            }
+-                        }
+-                    }
+-                }
+             }
+         }
+     }
+diff --git a/app/src/main/java/com/atharok/btremote/ui/screens/DevicesSelectionScreen.kt b/app/src/main/java/com/atharok/btremote/ui/screens/DevicesSelectionScreen.kt
+index 182ba46..43e4f95 100644
+--- a/app/src/main/java/com/atharok/btremote/ui/screens/DevicesSelectionScreen.kt
++++ b/app/src/main/java/com/atharok/btremote/ui/screens/DevicesSelectionScreen.kt
+@@ -3,6 +3,7 @@ package com.atharok.btremote.ui.screens
+ import android.bluetooth.BluetoothHidDevice
+ import android.content.Context
+ import androidx.activity.compose.BackHandler
++import com.atharok.btremote.common.extensions.getActivity
+ import androidx.annotation.StringRes
+ import androidx.compose.foundation.clickable
+ import androidx.compose.foundation.layout.Arrangement
+@@ -97,7 +98,7 @@ fun DevicesSelectionScreen(
+ 
+     // If the service isn't started and Bluetooth is enabled, we start the service.
+     LaunchedEffect(isBluetoothServiceRunning) {
+-        if(!isBluetoothServiceRunning && isBluetoothEnabled) {
++        if(!isBluetoothServiceRunning && isBluetoothEnabled && context.getActivity()?.isFinishing != true) {
+             BluetoothHidService.start(context)
+         }
+     }
+diff --git a/app/src/main/res/drawable/round_close_24.xml b/app/src/main/res/drawable/round_close_24.xml
+new file mode 100644
+index 0000000..57511cc
+--- /dev/null
++++ b/app/src/main/res/drawable/round_close_24.xml
+@@ -0,0 +1,10 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp"
++    android:height="24dp"
++    android:viewportWidth="24"
++    android:viewportHeight="24"
++    android:tint="?attr/colorControlNormal">
++  <path
++      android:fillColor="@android:color/white"
++      android:pathData="M18.3,5.71c-0.39,-0.39 -1.02,-0.39 -1.41,0L12,10.59 7.11,5.7c-0.39,-0.39 -1.02,-0.39 -1.41,0 -0.39,0.39 -0.39,1.02 0,1.41L10.59,12 5.7,16.89c-0.39,0.39 -0.39,1.02 0,1.41 0.39,0.39 1.02,0.39 1.41,0L12,13.41l4.89,4.89c0.39,0.39 1.02,0.39 1.41,0 0.39,-0.39 0.39,-1.02 0,-1.41L13.41,12l4.89,-4.89c0.38,-0.38 0.38,-1.02 0,-1.4z"/>
++</vector>
+diff --git a/app/src/main/res/values-de/strings.xml b/app/src/main/res/values-de/strings.xml
+index ba7e235..1b5e78c 100644
+--- a/app/src/main/res/values-de/strings.xml
++++ b/app/src/main/res/values-de/strings.xml
+@@ -179,6 +179,7 @@
+     <string name="keyboard_bulgarian">Bulgarisch</string>
+     <string name="help_remote_control_buttons_are_not_working_message_2">Jede Anwendung die das HID-Protokoll benutzt, könnte auf ein anderes Protokoll zurückgreifen. Wenn du deine Geräte zuvor durch eine andere Anwendung gekoppelt hast, kann es sein, dass du sie erneut koppeln musst, um das Profil zurückzusetzen. Ohne diesen Schritt könnten Knöpfe nicht richtig funktionieren und falsche Werte senden.</string>
+     <string name="open">Öffnen</string>
++    <string name="quit">Beenden</string>
+     <string name="connected_off">Keine Geräte verbunden</string>
+     <string name="integrate_advanced_keyboard_into_the_view">Die erweiterte Tastatur in die Ansicht integrieren</string>
+     <string name="keyboard_ukrainian">Ukrainisch</string>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 6f3cdd1..27cd6cd 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -11,6 +11,7 @@
+     <string name="app_name">BT Remote</string>
+     <string name="open">Open</string>
+     <string name="close">Close</string>
++    <string name="quit">Quit</string>
+     <string name="error">Error</string>
+     <string name="retry">Retry</string>
+ 
