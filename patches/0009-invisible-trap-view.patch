@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: holi <oliver@hinzmann.xyz>
+Date: Sat, 19 Dec 2026 21:14:43 +0100
+Subject: [PATCH] invisible trap view
+
+
+diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt b/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
+index bb70f18..8b2b5e6 100644
+--- a/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
++++ b/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
+@@ -101,9 +101,14 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+         val params = WindowManager.LayoutParams(
+             1, 1,
+             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+-            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+-            PixelFormat.TRANSLUCENT
+-        )
++            // Not touchable: taps go to the app below; the window only needs the focus.
++            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
++            PixelFormat.TRANSPARENT
++        ).apply {
++            // Fully invisible.
++            alpha = 0f
++            dimAmount = 0f
++        }
+         try {
+             windowManager.addView(view, params)
+         } catch (exception: Exception) {
+diff --git a/app/src/main/java/com/atharok/btremote/ui/views/mouse/MouseTrap.kt b/app/src/main/java/com/atharok/btremote/ui/views/mouse/MouseTrap.kt
+index 72f3053..3a64feb 100644
+--- a/app/src/main/java/com/atharok/btremote/ui/views/mouse/MouseTrap.kt
++++ b/app/src/main/java/com/atharok/btremote/ui/views/mouse/MouseTrap.kt
+@@ -2,6 +2,7 @@ package com.atharok.btremote.ui.views.mouse
+ 
+ import android.annotation.SuppressLint
+ import android.content.Context
++import android.os.Build
+ import android.view.InputDevice
+ import android.view.KeyEvent
+ import android.view.MotionEvent
+@@ -189,6 +190,9 @@ internal class TrapInputView(
+     init {
+         isFocusable = true
+         isFocusableInTouchMode = true
++        // Nothing may be drawn: no background and no keyboard focus highlight.
++        background = null
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) defaultFocusHighlightEnabled = false
+         setOnCapturedPointerListener { _, event -> onCapturedPointer(event) }
+         setOnKeyListener { _, _, event -> onKey(event) }
+     }
