@@ -4,8 +4,16 @@ Date: Sat, 19 Dec 2026 18:03:23 +0000
 Subject: [PATCH] mouse trap screen
 
 
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 498c507..e35fd1f 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -66,2 +66,3 @@
+             android:exported="true"
++            android:configChanges="keyboard|keyboardHidden|navigation"
+             android:windowSoftInputMode="adjustResize"
 diff --git a/app/src/main/java/com/atharok/btremote/ui/app/BtRemoteApp.kt b/app/src/main/java/com/atharok/btremote/ui/app/BtRemoteApp.kt
-index 13c4a66..eedc0f6 100644
+index 13c4a66..8e1a84d 100644
 --- a/app/src/main/java/com/atharok/btremote/ui/app/BtRemoteApp.kt
 +++ b/app/src/main/java/com/atharok/btremote/ui/app/BtRemoteApp.kt
 @@ -42,2 +42,3 @@ import com.atharok.btremote.ui.screens.DevicesSelectionScreen
@@ -33,6 +41,13 @@ index 13c4a66..eedc0f6 100644
 +                            bluetoothDeviceHidConnectionState = bluetoothDeviceHidConnectionState,
 +                            closeApp = { navController.navigateUp() },
                              navigateToSettings = navigateToSettings,
+@@ -228,3 +242,5 @@ fun BtRemoteApp(
+                     // If the app goes into the background
+-                    if(event == Lifecycle.Event.ON_STOP) {
++                    // A configuration change (e.g. a Bluetooth keyboard connecting) recreates the
++                    // activity: keep the service running, or the HID app gets unregistered.
++                    if(event == Lifecycle.Event.ON_STOP && context.getActivity()?.isChangingConfigurations != true) {
+                         // If we are in the device selection view
 diff --git a/app/src/main/java/com/atharok/btremote/ui/navigation/AppNavDestination.kt b/app/src/main/java/com/atharok/btremote/ui/navigation/AppNavDestination.kt
 index a948f45..8e66f6d 100644
 --- a/app/src/main/java/com/atharok/btremote/ui/navigation/AppNavDestination.kt
