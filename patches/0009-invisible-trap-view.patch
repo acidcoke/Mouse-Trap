@@ -5,23 +5,27 @@ Subject: [PATCH] invisible trap view
 
 
 diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt b/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
-index bb70f18..5f1b155 100644
+index bb70f18..c6c86f0 100644
 --- a/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
 +++ b/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
-@@ -101,8 +101,11 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+@@ -101,9 +101,14 @@ class MouseTrapAccessibilityService : AccessibilityService() {
          val params = WindowManager.LayoutParams(
              1, 1,
              WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
 -            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
 -            PixelFormat.TRANSLUCENT
+-        )
 +            // Not touchable: taps go to the app below; the window only needs the focus.
 +            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
-+            // The view draws nothing. The window must not get alpha 0: Android then treats it as
-+            // invisible and it can't take the focus, so the mouse wouldn't be captured.
 +            PixelFormat.TRANSPARENT
-         )
++        ).apply {
++            // Practically invisible. Not 0: Android then treats the window as invisible and it
++            // can't take the focus, so the mouse wouldn't be captured.
++            alpha = 0.01f
++        }
          try {
              windowManager.addView(view, params)
+         } catch (exception: Exception) {
 diff --git a/app/src/main/java/com/atharok/btremote/ui/views/mouse/MouseTrap.kt b/app/src/main/java/com/atharok/btremote/ui/views/mouse/MouseTrap.kt
 index 72f3053..3a64feb 100644
 --- a/app/src/main/java/com/atharok/btremote/ui/views/mouse/MouseTrap.kt

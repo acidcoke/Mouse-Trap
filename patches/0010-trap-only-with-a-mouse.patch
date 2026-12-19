@@ -5,7 +5,7 @@ Subject: [PATCH] trap only with a mouse
 
 
 diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt b/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
-index 5f1b155..e3efbbf 100644
+index c6c86f0..bdb47a1 100644
 --- a/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
 +++ b/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
 @@ -20,6 +20,7 @@ import com.atharok.btremote.ui.views.mouse.MouseTrapSettingsStore
