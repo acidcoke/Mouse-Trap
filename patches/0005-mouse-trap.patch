@@ -66,10 +66,10 @@ index b1cd4e6..a0fe1ee 100644
      PhysicalVolumeButtonsHandler(
 diff --git a/app/src/main/java/com/atharok/btremote/ui/views/mouse/MouseTrap.kt b/app/src/main/java/com/atharok/btremote/ui/views/mouse/MouseTrap.kt
 new file mode 100644
-index 0000000..14f33a4
+index 0000000..7d62f08
 --- /dev/null
 +++ b/app/src/main/java/com/atharok/btremote/ui/views/mouse/MouseTrap.kt
-@@ -0,0 +1,108 @@
+@@ -0,0 +1,134 @@
 +package com.atharok.btremote.ui.views.mouse
 +
 +import android.view.InputDevice
@@ -83,6 +83,8 @@ index 0000000..14f33a4
 +import androidx.compose.runtime.rememberUpdatedState
 +import androidx.compose.ui.platform.LocalView
 +import androidx.core.view.ViewCompat
++
++private const val CTRL_DEBOUNCE_MILLIS = 400L
 +
 +/**
 + * Mouse trap: pressing Ctrl (alone) on a keyboard attached to the phone captures the mouse attached
@@ -101,9 +103,11 @@ index 0000000..14f33a4
 +    val currentSendMouseReport by rememberUpdatedState(sendMouseReport)
 +
 +    // Ctrl toggles the trap. It only counts if no other key was pressed while Ctrl was held, so
-+    // shortcuts like Ctrl+C don't toggle it.
++    // shortcuts like Ctrl+C don't toggle it. A bouncing Ctrl key sends a second press right after
++    // the first, so presses shortly after a toggle are ignored.
 +    DisposableEffect(view) {
 +        var isCtrlAlone = false
++        var lastToggleTime = Long.MIN_VALUE / 2
 +        val keyListener = ViewCompat.OnUnhandledKeyEventListenerCompat { _, event ->
 +            val isCtrl = event.keyCode == KeyEvent.KEYCODE_CTRL_LEFT ||
 +                    event.keyCode == KeyEvent.KEYCODE_CTRL_RIGHT
@@ -117,7 +121,10 @@ index 0000000..14f33a4
 +                    true
 +                }
 +                event.action == KeyEvent.ACTION_UP -> {
-+                    if (isCtrlAlone) currentOnTrappedChange(!currentIsTrapped)
++                    if (isCtrlAlone && event.eventTime - lastToggleTime >= CTRL_DEBOUNCE_MILLIS) {
++                        lastToggleTime = event.eventTime
++                        currentOnTrappedChange(!currentIsTrapped)
++                    }
 +                    isCtrlAlone = false
 +                    true
 +                }
@@ -134,8 +141,8 @@ index 0000000..14f33a4
 +        if (!isTrapped) return@DisposableEffect onDispose {}
 +
 +        var buttons = 0
-+        view.setOnCapturedPointerListener { _, event ->
-+            if (!event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) return@setOnCapturedPointerListener false
++        val capturedPointerListener = View.OnCapturedPointerListener { _, event ->
++            if (!event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) return@OnCapturedPointerListener false
 +
 +            // Android's button bits (primary 1, secondary 2, tertiary 4) match the HID report.
 +            buttons = event.buttonState and (
@@ -160,18 +167,37 @@ index 0000000..14f33a4
 +            true
 +        }
 +
++        // Android delivers captured mouse events only to the view that has keyboard focus, so the
++        // listener has to sit on that view, and follow it if the focus moves.
++        var target: View? = null
++        fun attachListenerTo(newTarget: View) {
++            if (newTarget === target) return
++            target?.setOnCapturedPointerListener(null)
++            newTarget.setOnCapturedPointerListener(capturedPointerListener)
++            target = newTarget
++        }
++        if (view.rootView.findFocus() == null) {
++            view.isFocusableInTouchMode = true
++            view.requestFocus()
++        }
++        attachListenerTo(view.rootView.findFocus() ?: view)
++        val focusChangeListener = ViewTreeObserver.OnGlobalFocusChangeListener { _, newFocus ->
++            attachListenerTo(newFocus ?: view)
++        }
++        view.viewTreeObserver.addOnGlobalFocusChangeListener(focusChangeListener)
++
 +        // Android drops the capture when the window loses focus (Home, notifications, dialogs...).
-+        val focusListener = ViewTreeObserver.OnWindowFocusChangeListener { hasFocus ->
++        val windowFocusListener = ViewTreeObserver.OnWindowFocusChangeListener { hasFocus ->
 +            if (!hasFocus) currentOnTrappedChange(false)
 +        }
-+        view.viewTreeObserver.addOnWindowFocusChangeListener(focusListener)
++        view.viewTreeObserver.addOnWindowFocusChangeListener(windowFocusListener)
 +
-+        if (!view.isFocused) view.requestFocus()
 +        view.requestPointerCapture()
 +
 +        onDispose {
-+            view.viewTreeObserver.removeOnWindowFocusChangeListener(focusListener)
-+            view.setOnCapturedPointerListener(null)
++            view.viewTreeObserver.removeOnWindowFocusChangeListener(windowFocusListener)
++            view.viewTreeObserver.removeOnGlobalFocusChangeListener(focusChangeListener)
++            target?.setOnCapturedPointerListener(null)
 +            view.releasePointerCapture()
 +            // Don't leave a button stuck down on the host.
 +            if (buttons != 0) currentSendMouseReport(0, 0f, 0f, 0f)
