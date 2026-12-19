@@ -1,0 +1,871 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 19 Dec 2026 18:03:23 +0000
+Subject: [PATCH] mouse trap screen
+
+
+diff --git a/app/src/main/java/com/atharok/btremote/ui/app/BtRemoteApp.kt b/app/src/main/java/com/atharok/btremote/ui/app/BtRemoteApp.kt
+index 13c4a66..eedc0f6 100644
+--- a/app/src/main/java/com/atharok/btremote/ui/app/BtRemoteApp.kt
++++ b/app/src/main/java/com/atharok/btremote/ui/app/BtRemoteApp.kt
+@@ -42,2 +42,3 @@ import com.atharok.btremote.ui.screens.DevicesSelectionScreen
+ import com.atharok.btremote.ui.screens.DistantDevicePairScreen
++import com.atharok.btremote.ui.screens.MouseTrapScreen
+ import com.atharok.btremote.ui.screens.RemoteScreen
+@@ -213,6 +214,19 @@ fun BtRemoteApp(
+ 
++                    // The mouse trap is the default screen once a host is connected.
+                     remoteScreen = {
+-                        RemoteScreen(
++                        MouseTrapScreen(
+                             bluetoothDeviceHidConnectionState = bluetoothDeviceHidConnectionState,
+                             closeApp = { context.getActivity()?.moveTaskToBack(true) },
++                            navigateToRemoteScreen = {
++                                navController.navigateTo(AppNavDestination.ClassicRemoteDestination.route)
++                            },
++                            navigateToSettings = navigateToSettings,
++                            modifier = Modifier
++                        )
++                    },
++
++                    classicRemoteScreen = {
++                        RemoteScreen(
++                            bluetoothDeviceHidConnectionState = bluetoothDeviceHidConnectionState,
++                            closeApp = { navController.navigateUp() },
+                             navigateToSettings = navigateToSettings,
+diff --git a/app/src/main/java/com/atharok/btremote/ui/navigation/AppNavDestination.kt b/app/src/main/java/com/atharok/btremote/ui/navigation/AppNavDestination.kt
+index a948f45..8e66f6d 100644
+--- a/app/src/main/java/com/atharok/btremote/ui/navigation/AppNavDestination.kt
++++ b/app/src/main/java/com/atharok/btremote/ui/navigation/AppNavDestination.kt
+@@ -11,2 +11,3 @@ sealed class AppNavDestination(val route: String) {
+     data object RemoteDestination: AppNavDestination(route = "bluetooth_remote_route")
++    data object ClassicRemoteDestination: AppNavDestination(route = "bluetooth_classic_remote_route")
+ }
+\ No newline at end of file
+diff --git a/app/src/main/java/com/atharok/btremote/ui/navigation/AppNavHost.kt b/app/src/main/java/com/atharok/btremote/ui/navigation/AppNavHost.kt
+index 576e63d..9eabefd 100644
+--- a/app/src/main/java/com/atharok/btremote/ui/navigation/AppNavHost.kt
++++ b/app/src/main/java/com/atharok/btremote/ui/navigation/AppNavHost.kt
+@@ -50,2 +50,3 @@ fun AppNavHost(
+     remoteScreen: @Composable () -> Unit,
++    classicRemoteScreen: @Composable () -> Unit,
+     modifier: Modifier = Modifier
+@@ -137,2 +138,12 @@ fun AppNavHost(
+         }
++
++        composable(
++            route = AppNavDestination.ClassicRemoteDestination.route,
++            enterTransition = enterTransition,
++            exitTransition = exitTransition,
++            popEnterTransition = popEnterTransition,
++            popExitTransition = popExitTransition
++        ) {
++            classicRemoteScreen()
++        }
+     }
+diff --git a/app/src/main/java/com/atharok/btremote/ui/screens/MouseTrapScreen.kt b/app/src/main/java/com/atharok/btremote/ui/screens/MouseTrapScreen.kt
+new file mode 100644
+index 0000000..c20175f
+--- /dev/null
++++ b/app/src/main/java/com/atharok/btremote/ui/screens/MouseTrapScreen.kt
+@@ -0,0 +1,364 @@
++package com.atharok.btremote.ui.screens
++
++import android.content.Context
++import android.view.KeyEvent
++import androidx.activity.compose.BackHandler
++import androidx.compose.foundation.focusable
++import androidx.compose.foundation.layout.Arrangement
++import androidx.compose.foundation.layout.Box
++import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.layout.Row
++import androidx.compose.foundation.layout.Spacer
++import androidx.compose.foundation.layout.fillMaxWidth
++import androidx.compose.foundation.layout.padding
++import androidx.compose.foundation.layout.width
++import androidx.compose.foundation.rememberScrollState
++import androidx.compose.foundation.verticalScroll
++import androidx.compose.material3.AlertDialog
++import androidx.compose.material3.Button
++import androidx.compose.material3.Card
++import androidx.compose.material3.DropdownMenu
++import androidx.compose.material3.DropdownMenuItem
++import androidx.compose.material3.HorizontalDivider
++import androidx.compose.material3.Icon
++import androidx.compose.material3.MaterialTheme
++import androidx.compose.material3.OutlinedButton
++import androidx.compose.material3.Slider
++import androidx.compose.material3.Switch
++import androidx.compose.material3.Text
++import androidx.compose.material3.TextButton
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.LaunchedEffect
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.setValue
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.focus.FocusRequester
++import androidx.compose.ui.focus.focusRequester
++import androidx.compose.ui.input.key.KeyEventType
++import androidx.compose.ui.input.key.onPreviewKeyEvent
++import androidx.compose.ui.input.key.type
++import androidx.compose.ui.platform.LocalContext
++import androidx.compose.ui.res.dimensionResource
++import androidx.compose.ui.res.stringResource
++import androidx.lifecycle.compose.collectAsStateWithLifecycle
++import com.atharok.btremote.R
++import com.atharok.btremote.common.utils.AppIcons
++import com.atharok.btremote.domain.entities.DeviceHidConnectionState
++import com.atharok.btremote.presentation.viewmodel.RemoteViewModel
++import com.atharok.btremote.ui.components.AppScaffold
++import com.atharok.btremote.ui.components.BasicIconButton
++import com.atharok.btremote.ui.components.SettingsIconButton
++import com.atharok.btremote.ui.views.mouse.HID_BUTTON_LEFT
++import com.atharok.btremote.ui.views.mouse.HID_BUTTON_MIDDLE
++import com.atharok.btremote.ui.views.mouse.HID_BUTTON_RIGHT
++import com.atharok.btremote.ui.views.mouse.HidKeyCodes
++import com.atharok.btremote.ui.views.mouse.MouseTrap
++import com.atharok.btremote.ui.views.mouse.MouseTrapSettings
++import com.atharok.btremote.ui.views.mouse.MouseTrapSettingsStore
++import org.koin.androidx.compose.koinViewModel
++import kotlin.math.roundToInt
++
++/** What a key recording dialog is recording. */
++private sealed interface KeyRecording {
++    data object TrapKey : KeyRecording
++    data object RemapSource : KeyRecording
++    data class RemapTarget(val sourceKeyId: Int) : KeyRecording
++}
++
++/**
++ * Default screen once a host is connected: traps the mouse and keyboard attached to the phone and
++ * configures how their input is sent (trap key, mouse, key remapping).
++ */
++@Composable
++fun MouseTrapScreen(
++    bluetoothDeviceHidConnectionState: DeviceHidConnectionState,
++    closeApp: () -> Unit,
++    navigateToRemoteScreen: () -> Unit,
++    navigateToSettings: () -> Unit,
++    modifier: Modifier = Modifier,
++    remoteViewModel: RemoteViewModel = koinViewModel(),
++    context: Context = LocalContext.current
++) {
++    val store = remember { MouseTrapSettingsStore.get(context) }
++    val settings by store.settings.collectAsStateWithLifecycle()
++
++    var isTrapped by remember { mutableStateOf(false) }
++    var keyRecording: KeyRecording? by remember { mutableStateOf(null) }
++
++    BackHandler(enabled = true, onBack = closeApp)
++
++    MouseTrap(
++        isTrapped = isTrapped,
++        onTrappedChange = { isTrapped = it },
++        sendMouseReport = remoteViewModel.sendTrappedMouseReport,
++        sendKeyboardReport = remoteViewModel.sendKeyboardReport
++    )
++
++    AppScaffold(
++        title = bluetoothDeviceHidConnectionState.deviceName.ifEmpty { stringResource(R.string.mouse_trap) },
++        modifier = modifier,
++        topBarActions = {
++            BasicIconButton(
++                onClick = navigateToRemoteScreen,
++                icon = AppIcons.RemoteControl,
++                contentDescription = stringResource(R.string.mouse_trap_open_remote)
++            )
++            SettingsIconButton(onClick = navigateToSettings)
++            BasicIconButton(
++                onClick = { remoteViewModel.disconnectDevice() },
++                icon = AppIcons.Disconnect,
++                contentDescription = stringResource(R.string.disconnect)
++            )
++        }
++    ) { innerPadding ->
++        val padding = dimensionResource(R.dimen.padding_max)
++        Column(
++            modifier = Modifier
++                .verticalScroll(rememberScrollState())
++                .padding(innerPadding)
++                .padding(padding),
++            verticalArrangement = Arrangement.spacedBy(padding)
++        ) {
++            TrapCard(
++                trapKeyName = HidKeyCodes.name(settings.trapKeyId, joinModifierSides = true),
++                onTrap = { isTrapped = true }
++            )
++
++            // ---- Trap key ----
++            SectionTitle(stringResource(R.string.mouse_trap_trap_key))
++            KeyRow(
++                label = stringResource(R.string.mouse_trap_trap_key_description),
++                keyName = HidKeyCodes.name(settings.trapKeyId, joinModifierSides = true),
++                onChange = { keyRecording = KeyRecording.TrapKey }
++            )
++
++            HorizontalDivider()
++
++            // ---- Mouse ----
++            SectionTitle(stringResource(R.string.mouse))
++            Text(stringResource(R.string.mouse_trap_mouse_speed, settings.mouseSpeed))
++            Slider(
++                value = settings.mouseSpeed,
++                onValueChange = { speed ->
++                    store.update { it.copy(mouseSpeed = (speed * 4).roundToInt() / 4f) }
++                },
++                valueRange = 0.25f..4f,
++                steps = 14
++            )
++            SwitchRow(
++                label = stringResource(R.string.mouse_trap_invert_wheel),
++                checked = settings.invertWheel,
++                onCheckedChange = { checked -> store.update { it.copy(invertWheel = checked) } }
++            )
++            listOf(
++                R.string.mouse_trap_button_left,
++                R.string.mouse_trap_button_right,
++                R.string.mouse_trap_button_middle
++            ).forEachIndexed { index, labelRes ->
++                ButtonMapRow(
++                    label = stringResource(labelRes),
++                    value = settings.buttonMap[index],
++                    onValueChange = { hidButton ->
++                        store.update {
++                            it.copy(buttonMap = it.buttonMap.toMutableList().also { map -> map[index] = hidButton })
++                        }
++                    }
++                )
++            }
++
++            HorizontalDivider()
++
++            // ---- Keyboard remapping ----
++            SectionTitle(stringResource(R.string.mouse_trap_key_remapping))
++            if (settings.keyRemaps.isEmpty()) {
++                Text(
++                    text = stringResource(R.string.mouse_trap_no_remapping),
++                    style = MaterialTheme.typography.bodyMedium
++                )
++            }
++            settings.keyRemaps.entries.sortedBy { HidKeyCodes.name(it.key) }.forEach { (from, to) ->
++                RemapRow(
++                    from = HidKeyCodes.name(from),
++                    to = if (to == 0) stringResource(R.string.mouse_trap_key_disabled) else HidKeyCodes.name(to),
++                    onDelete = { store.update { it.copy(keyRemaps = it.keyRemaps - from) } }
++                )
++            }
++            OutlinedButton(onClick = { keyRecording = KeyRecording.RemapSource }) {
++                Text(stringResource(R.string.mouse_trap_add_remapping))
++            }
++
++            OutlinedButton(onClick = { store.update { MouseTrapSettings() } }) {
++                Text(stringResource(R.string.mouse_trap_reset))
++            }
++        }
++    }
++
++    // ---- Key recording dialogs ----
++    when (val recording = keyRecording) {
++        null -> {}
++        KeyRecording.TrapKey -> KeyRecordingDialog(
++            title = stringResource(R.string.mouse_trap_trap_key),
++            message = stringResource(R.string.mouse_trap_press_trap_key),
++            onKey = { keyId ->
++                store.update { it.copy(trapKeyId = keyId) }
++                keyRecording = null
++            },
++            onDismiss = { keyRecording = null }
++        )
++        KeyRecording.RemapSource -> KeyRecordingDialog(
++            title = stringResource(R.string.mouse_trap_add_remapping),
++            message = stringResource(R.string.mouse_trap_press_source_key),
++            onKey = { keyId -> keyRecording = KeyRecording.RemapTarget(keyId) },
++            onDismiss = { keyRecording = null }
++        )
++        is KeyRecording.RemapTarget -> KeyRecordingDialog(
++            title = stringResource(R.string.mouse_trap_add_remapping),
++            message = stringResource(R.string.mouse_trap_press_target_key, HidKeyCodes.name(recording.sourceKeyId)),
++            onKey = { keyId ->
++                if (HidKeyCodes.isSendable(keyId)) {
++                    store.update { it.copy(keyRemaps = it.keyRemaps + (recording.sourceKeyId to keyId)) }
++                    keyRecording = null
++                }
++            },
++            onDismiss = { keyRecording = null },
++            extraAction = stringResource(R.string.mouse_trap_disable_key) to {
++                store.update { it.copy(keyRemaps = it.keyRemaps + (recording.sourceKeyId to 0)) }
++                keyRecording = null
++            }
++        )
++    }
++}
++
++@Composable
++private fun TrapCard(trapKeyName: String, onTrap: () -> Unit) {
++    Card(modifier = Modifier.fillMaxWidth()) {
++        Column(
++            modifier = Modifier.padding(dimensionResource(R.dimen.padding_max)),
++            verticalArrangement = Arrangement.spacedBy(dimensionResource(R.dimen.padding_medium))
++        ) {
++            Row(verticalAlignment = Alignment.CenterVertically) {
++                Icon(AppIcons.Mouse, contentDescription = null)
++                Spacer(Modifier.width(dimensionResource(R.dimen.padding_medium)))
++                Icon(AppIcons.Keyboard, contentDescription = null)
++            }
++            Text(
++                text = stringResource(R.string.mouse_trap_description, trapKeyName),
++                style = MaterialTheme.typography.bodyMedium
++            )
++            Button(onClick = onTrap, modifier = Modifier.fillMaxWidth()) {
++                Text(stringResource(R.string.mouse_trap_start))
++            }
++        }
++    }
++}
++
++@Composable
++private fun SectionTitle(text: String) {
++    Text(text = text, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
++}
++
++@Composable
++private fun KeyRow(label: String, keyName: String, onChange: () -> Unit) {
++    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
++        Text(text = label, modifier = Modifier.weight(1f))
++        OutlinedButton(onClick = onChange) { Text(keyName) }
++    }
++}
++
++@Composable
++private fun SwitchRow(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
++    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
++        Text(text = label, modifier = Modifier.weight(1f))
++        Switch(checked = checked, onCheckedChange = onCheckedChange)
++    }
++}
++
++@Composable
++private fun ButtonMapRow(label: String, value: Int, onValueChange: (Int) -> Unit) {
++    val options = listOf(
++        HID_BUTTON_LEFT to stringResource(R.string.mouse_trap_send_left),
++        HID_BUTTON_RIGHT to stringResource(R.string.mouse_trap_send_right),
++        HID_BUTTON_MIDDLE to stringResource(R.string.mouse_trap_send_middle),
++        0 to stringResource(R.string.mouse_trap_key_disabled)
++    )
++    var expanded by remember { mutableStateOf(false) }
++    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
++        Text(text = label, modifier = Modifier.weight(1f))
++        Box {
++            OutlinedButton(onClick = { expanded = true }) {
++                Text(options.firstOrNull { it.first == value }?.second ?: "?")
++            }
++            DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
++                options.forEach { (hidButton, name) ->
++                    DropdownMenuItem(
++                        text = { Text(name) },
++                        onClick = {
++                            onValueChange(hidButton)
++                            expanded = false
++                        }
++                    )
++                }
++            }
++        }
++    }
++}
++
++@Composable
++private fun RemapRow(from: String, to: String, onDelete: () -> Unit) {
++    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
++        Text(text = "$from  →  $to", modifier = Modifier.weight(1f))
++        BasicIconButton(
++            onClick = onDelete,
++            icon = AppIcons.BluetoothUnpair, // trash can
++            contentDescription = stringResource(R.string.mouse_trap_delete_remapping)
++        )
++    }
++}
++
++/** Dialog that records the next key pressed on a physical keyboard. */
++@Composable
++private fun KeyRecordingDialog(
++    title: String,
++    message: String,
++    onKey: (keyId: Int) -> Unit,
++    onDismiss: () -> Unit,
++    extraAction: Pair<String, () -> Unit>? = null
++) {
++    val focusRequester = remember { FocusRequester() }
++    AlertDialog(
++        onDismissRequest = onDismiss,
++        title = { Text(title) },
++        text = {
++            Box(
++                modifier = Modifier
++                    .fillMaxWidth()
++                    .focusRequester(focusRequester)
++                    .onPreviewKeyEvent { keyEvent ->
++                        val event = keyEvent.nativeKeyEvent
++                        if (keyEvent.type == KeyEventType.KeyDown && event.repeatCount == 0 &&
++                            event.keyCode != KeyEvent.KEYCODE_BACK
++                        ) {
++                            onKey(HidKeyCodes.keyId(event))
++                        }
++                        // Swallow everything else too, so keys don't move the dialog's focus.
++                        event.keyCode != KeyEvent.KEYCODE_BACK
++                    }
++                    .focusable()
++            ) {
++                Text(message)
++            }
++            LaunchedEffect(Unit) { focusRequester.requestFocus() }
++        },
++        confirmButton = {
++            if (extraAction != null) {
++                TextButton(onClick = extraAction.second) { Text(extraAction.first) }
++            }
++        },
++        dismissButton = {
++            TextButton(onClick = onDismiss) { Text(stringResource(android.R.string.cancel)) }
++        }
++    )
++}
+diff --git a/app/src/main/java/com/atharok/btremote/ui/screens/RemoteScreen.kt b/app/src/main/java/com/atharok/btremote/ui/screens/RemoteScreen.kt
+index de8b36f..7c448fb 100644
+--- a/app/src/main/java/com/atharok/btremote/ui/screens/RemoteScreen.kt
++++ b/app/src/main/java/com/atharok/btremote/ui/screens/RemoteScreen.kt
+@@ -4,3 +4,2 @@ import android.bluetooth.BluetoothHidDevice
+ import android.content.Context
+-import android.widget.Toast
+ import android.content.res.Configuration
+@@ -70,3 +69,3 @@ import com.atharok.btremote.ui.views.remoteNavigation.RemoteDirectionalPadNaviga
+ import com.atharok.btremote.ui.views.remoteNavigation.RemoteSwipeNavigation
+-import com.atharok.btremote.ui.views.mouse.MouseTrapHandler
++import com.atharok.btremote.ui.views.mouse.MouseTrap
+ import org.koin.androidx.compose.koinViewModel
+@@ -108,14 +107,5 @@ fun RemoteScreen(
+     var isMouseTrapped: Boolean by remember { mutableStateOf(false) }
+-    MouseTrapHandler(
++    MouseTrap(
+         isTrapped = isMouseTrapped,
+-        onTrappedChange = { trapped ->
+-            if (trapped != isMouseTrapped) {
+-                isMouseTrapped = trapped
+-                Toast.makeText(
+-                    context,
+-                    if (trapped) R.string.mouse_trap_captured else R.string.mouse_trap_released,
+-                    Toast.LENGTH_SHORT
+-                ).show()
+-            }
+-        },
++        onTrappedChange = { isMouseTrapped = it },
+         sendMouseReport = remoteViewModel.sendTrappedMouseReport,
+diff --git a/app/src/main/java/com/atharok/btremote/ui/views/mouse/HidKeyCodes.kt b/app/src/main/java/com/atharok/btremote/ui/views/mouse/HidKeyCodes.kt
+index ac030e7..c7c0360 100644
+--- a/app/src/main/java/com/atharok/btremote/ui/views/mouse/HidKeyCodes.kt
++++ b/app/src/main/java/com/atharok/btremote/ui/views/mouse/HidKeyCodes.kt
+@@ -4,7 +4,19 @@ import android.view.KeyEvent
+ 
+-/** Maps Android key codes from a physical keyboard to USB HID keyboard usages and modifier bits. */
++/**
++ * Maps keys from a physical keyboard to USB HID keyboard usages and modifier bits.
++ *
++ * Keys are identified by a "key id": the Android key code, except for the extra key of ISO
++ * keyboards (<> on German ones), which Android reports as BACKSLASH too and only its scan code
++ * tells apart.
++ */
+ object HidKeyCodes {
+ 
++    const val ISO_EXTRA_KEY_ID = 100_000
++    private const val ISO_EXTRA_KEY_SCAN_CODE = 86
++
++    fun keyId(event: KeyEvent): Int =
++        if (event.scanCode == ISO_EXTRA_KEY_SCAN_CODE) ISO_EXTRA_KEY_ID else event.keyCode
++
+     /** Bit of a modifier key in the first byte of the keyboard report, or 0 if it isn't one. */
+-    fun modifierBit(keyCode: Int): Int = when (keyCode) {
++    fun modifierBit(keyId: Int): Int = when (keyId) {
+         KeyEvent.KEYCODE_CTRL_LEFT -> 0x01
+@@ -21,7 +33,5 @@ object HidKeyCodes {
+     /** HID usage of a (non-modifier) key, or 0 if it has none. */
+-    fun usage(event: KeyEvent): Int {
+-        // Android reports the extra key of ISO keyboards (<> on German ones) as BACKSLASH too;
+-        // only its scan code tells it apart.
+-        if (event.scanCode == ISO_EXTRA_KEY_SCAN_CODE) return 0x64
+-        val keyCode = event.keyCode
++    fun usage(keyId: Int): Int {
++        if (keyId == ISO_EXTRA_KEY_ID) return 0x64
++        val keyCode = keyId
+         return when (keyCode) {
+@@ -36,3 +46,30 @@ object HidKeyCodes {
+ 
+-    private const val ISO_EXTRA_KEY_SCAN_CODE = 86
++    /** Whether the host can receive this key at all. */
++    fun isSendable(keyId: Int): Boolean = modifierBit(keyId) != 0 || usage(keyId) != 0
++
++    /** Left and right modifiers count as the same key (e.g. either Ctrl). */
++    fun isSameKey(keyId: Int, otherKeyId: Int): Boolean =
++        keyId == otherKeyId || (modifierFamily(keyId) != null && modifierFamily(keyId) == modifierFamily(otherKeyId))
++
++    private fun modifierFamily(keyId: Int): String? = when (keyId) {
++        KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_CTRL_RIGHT -> "Ctrl"
++        KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_SHIFT_RIGHT -> "Shift"
++        KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_ALT_RIGHT -> "Alt"
++        KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_META_RIGHT -> "Meta"
++        else -> null
++    }
++
++    /** Readable name of a key, e.g. "Ctrl", "A", "Arrow up", "F5". */
++    fun name(keyId: Int, joinModifierSides: Boolean = false): String {
++        if (keyId == ISO_EXTRA_KEY_ID) return "<>"
++        if (joinModifierSides) modifierFamily(keyId)?.let { return it }
++        val raw = KeyEvent.keyCodeToString(keyId).removePrefix("KEYCODE_")
++        if (raw.toIntOrNull() != null) return "#$raw"
++        return raw
++            .replace("DPAD_", "ARROW_")
++            .replace("MOVE_", "")
++            .split("_")
++            .joinToString(" ") { it.lowercase() }
++            .replaceFirstChar { it.uppercase() }
++    }
+ 
+diff --git a/app/src/main/java/com/atharok/btremote/ui/views/mouse/MouseTrap.kt b/app/src/main/java/com/atharok/btremote/ui/views/mouse/MouseTrap.kt
+index 5bf48ab..f2e34d5 100644
+--- a/app/src/main/java/com/atharok/btremote/ui/views/mouse/MouseTrap.kt
++++ b/app/src/main/java/com/atharok/btremote/ui/views/mouse/MouseTrap.kt
+@@ -2,2 +2,3 @@ package com.atharok.btremote.ui.views.mouse
+ 
++import android.content.Context
+ import android.view.InputDevice
+@@ -8,2 +9,3 @@ import android.view.ViewGroup
+ import android.view.ViewTreeObserver
++import android.widget.Toast
+ import androidx.compose.runtime.Composable
+@@ -13,3 +15,6 @@ import androidx.compose.runtime.remember
+ import androidx.compose.runtime.rememberUpdatedState
++import androidx.compose.ui.platform.LocalContext
+ import androidx.compose.ui.platform.LocalView
++import androidx.lifecycle.compose.collectAsStateWithLifecycle
++import com.atharok.btremote.R
+ import androidx.core.view.ViewCompat
+@@ -17,23 +22,21 @@ import androidx.core.view.doOnLayout
+ 
+-private const val CTRL_DEBOUNCE_MILLIS = 400L
++private const val TRAP_KEY_DEBOUNCE_MILLIS = 400L
+ 
+ /**
+- * Detects a lone Ctrl press (no other key pressed while Ctrl was held, so shortcuts like Ctrl+C
+- * don't count). A bouncing Ctrl key sends a second press right after the first, so presses shortly
+- * after a toggle are ignored.
++ * Detects a lone press of the trap key (no other key pressed while it was held, so shortcuts like
++ * Ctrl+C don't count). A bouncing key sends a second press right after the first, so presses
++ * shortly after a toggle are ignored.
+  */
+-private class CtrlToggleDetector {
+-    private var isCtrlAlone = false
++private class TrapKeyDetector {
++    private var isTrapKeyAlone = false
+     private var lastToggleTime = Long.MIN_VALUE / 2
+ 
+-    /** Returns true when [event] completes a lone Ctrl press that should toggle the trap. */
+-    fun onKeyEvent(event: KeyEvent): Boolean {
+-        val isCtrl = event.keyCode == KeyEvent.KEYCODE_CTRL_LEFT ||
+-                event.keyCode == KeyEvent.KEYCODE_CTRL_RIGHT
++    /** Returns true when [event] completes a lone trap key press that should toggle the trap. */
++    fun onKeyEvent(event: KeyEvent, isTrapKey: Boolean): Boolean {
+         when {
+-            !isCtrl -> if (event.action == KeyEvent.ACTION_DOWN) isCtrlAlone = false
+-            event.action == KeyEvent.ACTION_DOWN -> if (event.repeatCount == 0) isCtrlAlone = true
++            !isTrapKey -> if (event.action == KeyEvent.ACTION_DOWN) isTrapKeyAlone = false
++            event.action == KeyEvent.ACTION_DOWN -> if (event.repeatCount == 0) isTrapKeyAlone = true
+             event.action == KeyEvent.ACTION_UP -> {
+-                val toggle = isCtrlAlone && event.eventTime - lastToggleTime >= CTRL_DEBOUNCE_MILLIS
+-                isCtrlAlone = false
++                val toggle = isTrapKeyAlone && event.eventTime - lastToggleTime >= TRAP_KEY_DEBOUNCE_MILLIS
++                isTrapKeyAlone = false
+                 if (toggle) {
+@@ -49,5 +52,41 @@ private class CtrlToggleDetector {
+ /**
+- * Mouse trap: pressing Ctrl (alone) on a keyboard attached to the phone captures the mouse and the
+- * keyboard attached to the phone, and all their input is sent to the connected Bluetooth host.
+- * Pressing Ctrl again releases them. Android also releases them when the app loses focus.
++ * Mouse trap with the user's settings, a message when it traps or releases, and [isTrapped] state
++ * owned by the caller.
++ */
++@Composable
++fun MouseTrap(
++    isTrapped: Boolean,
++    onTrappedChange: (Boolean) -> Unit,
++    sendMouseReport: (buttons: Int, x: Float, y: Float, wheel: Float) -> Unit,
++    sendKeyboardReport: (ByteArray) -> Unit,
++    context: Context = LocalContext.current
++) {
++    val store = remember { MouseTrapSettingsStore.get(context) }
++    val settings by store.settings.collectAsStateWithLifecycle()
++
++    MouseTrapHandler(
++        isTrapped = isTrapped,
++        onTrappedChange = { trapped ->
++            if (trapped != isTrapped) {
++                onTrappedChange(trapped)
++                Toast.makeText(
++                    context,
++                    context.getString(
++                        if (trapped) R.string.mouse_trap_captured else R.string.mouse_trap_released,
++                        HidKeyCodes.name(settings.trapKeyId, joinModifierSides = true)
++                    ),
++                    Toast.LENGTH_SHORT
++                ).show()
++            }
++        },
++        settings = settings,
++        sendMouseReport = sendMouseReport,
++        sendKeyboardReport = sendKeyboardReport
++    )
++}
++
++/**
++ * Mouse trap: pressing the trap key (alone) on a keyboard attached to the phone captures the mouse
++ * and the keyboard attached to the phone, and all their input is sent to the connected Bluetooth
++ * host. Pressing it again releases them. Android also releases them when the app loses focus.
+  */
+@@ -57,2 +96,3 @@ fun MouseTrapHandler(
+     onTrappedChange: (Boolean) -> Unit,
++    settings: MouseTrapSettings,
+     sendMouseReport: (buttons: Int, x: Float, y: Float, wheel: Float) -> Unit,
+@@ -65,11 +105,14 @@ fun MouseTrapHandler(
+     val currentSendKeyboardReport by rememberUpdatedState(sendKeyboardReport)
+-    val ctrlToggleDetector = remember { CtrlToggleDetector() }
++    val currentSettings by rememberUpdatedState(settings)
++    val trapKeyDetector = remember { TrapKeyDetector() }
++    fun isTrapKey(event: KeyEvent) = HidKeyCodes.isSameKey(HidKeyCodes.keyId(event), currentSettings.trapKeyId)
+ 
+-    // While not trapped: a lone Ctrl press traps the mouse and keyboard.
++    // While not trapped: a lone trap key press traps the mouse and keyboard.
+     DisposableEffect(view) {
+         val keyListener = ViewCompat.OnUnhandledKeyEventListenerCompat { _, event ->
+-            if (ctrlToggleDetector.onKeyEvent(event)) {
++            val isTrapKey = isTrapKey(event)
++            if (trapKeyDetector.onKeyEvent(event, isTrapKey)) {
+                 currentOnTrappedChange(!currentIsTrapped)
+             }
+-            event.keyCode == KeyEvent.KEYCODE_CTRL_LEFT || event.keyCode == KeyEvent.KEYCODE_CTRL_RIGHT
++            isTrapKey
+         }
+@@ -98,6 +141,8 @@ fun MouseTrapHandler(
+ 
+-            // Android's button bits (primary 1, secondary 2, tertiary 4) match the HID report.
+-            buttons = event.buttonState and (
+-                    MotionEvent.BUTTON_PRIMARY or MotionEvent.BUTTON_SECONDARY or MotionEvent.BUTTON_TERTIARY
+-                    )
++            val settings = currentSettings
++            val buttonState = event.buttonState
++            buttons = 0
++            if (buttonState and MotionEvent.BUTTON_PRIMARY != 0) buttons = buttons or settings.buttonMap[0]
++            if (buttonState and MotionEvent.BUTTON_SECONDARY != 0) buttons = buttons or settings.buttonMap[1]
++            if (buttonState and MotionEvent.BUTTON_TERTIARY != 0) buttons = buttons or settings.buttonMap[2]
+ 
+@@ -117,3 +162,4 @@ fun MouseTrapHandler(
+             }
+-            currentSendMouseReport(buttons, dx, dy, wheel)
++            if (settings.invertWheel) wheel = -wheel
++            currentSendMouseReport(buttons, dx * settings.mouseSpeed, dy * settings.mouseSpeed, wheel)
+             true
+@@ -129,8 +175,22 @@ fun MouseTrapHandler(
+         trapView.setOnKeyListener { _, _, event ->
+-            val toggle = ctrlToggleDetector.onKeyEvent(event)
+-
+-            val modifierBit = HidKeyCodes.modifierBit(event.keyCode)
+-            val usage = if (modifierBit == 0) HidKeyCodes.usage(event) else 0
++            val physicalKeyId = HidKeyCodes.keyId(event)
++            val isTrapKey = isTrapKey(event)
++            val toggle = trapKeyDetector.onKeyEvent(event, isTrapKey)
+             // Keys the host can't receive (volume, media...) are left to the phone.
+-            if (modifierBit == 0 && usage == 0) return@setOnKeyListener false
++            if (!isTrapKey && !HidKeyCodes.isSendable(physicalKeyId) && physicalKeyId !in currentSettings.keyRemaps) {
++                return@setOnKeyListener false
++            }
++
++            // A trap key that is a modifier (e.g. Ctrl) is also sent, so shortcuts like Ctrl+C
++            // still reach the host. Any other trap key stays with the trap.
++            val keyId = when {
++                isTrapKey && HidKeyCodes.modifierBit(physicalKeyId) == 0 -> 0
++                else -> currentSettings.keyRemaps[physicalKeyId] ?: physicalKeyId
++            }
++            val modifierBit = HidKeyCodes.modifierBit(keyId)
++            val usage = if (modifierBit == 0) HidKeyCodes.usage(keyId) else 0
++            if (modifierBit == 0 && usage == 0) { // disabled key
++                if (toggle) currentOnTrappedChange(false)
++                return@setOnKeyListener true
++            }
+ 
+diff --git a/app/src/main/java/com/atharok/btremote/ui/views/mouse/MouseTrapSettings.kt b/app/src/main/java/com/atharok/btremote/ui/views/mouse/MouseTrapSettings.kt
+new file mode 100644
+index 0000000..45f298d
+--- /dev/null
++++ b/app/src/main/java/com/atharok/btremote/ui/views/mouse/MouseTrapSettings.kt
+@@ -0,0 +1,85 @@
++package com.atharok.btremote.ui.views.mouse
++
++import android.content.Context
++import android.view.KeyEvent
++import kotlinx.coroutines.flow.MutableStateFlow
++import kotlinx.coroutines.flow.StateFlow
++
++/** HID mouse button bits, as used in the mouse report. */
++const val HID_BUTTON_LEFT = 0x01
++const val HID_BUTTON_RIGHT = 0x02
++const val HID_BUTTON_MIDDLE = 0x04
++
++data class MouseTrapSettings(
++    /** Key id (see [HidKeyCodes.keyId]) that traps and releases the mouse and keyboard. */
++    val trapKeyId: Int = KeyEvent.KEYCODE_CTRL_LEFT,
++    val mouseSpeed: Float = 1f,
++    val invertWheel: Boolean = false,
++    /** HID button sent for the physical left, right and middle button (0 = disabled). */
++    val buttonMap: List<Int> = listOf(HID_BUTTON_LEFT, HID_BUTTON_RIGHT, HID_BUTTON_MIDDLE),
++    /** Physical key id -> key id sent to the host instead (0 = key disabled). */
++    val keyRemaps: Map<Int, Int> = emptyMap()
++)
++
++/** Stores the mouse trap settings on the phone and publishes them as a [StateFlow]. */
++class MouseTrapSettingsStore private constructor(context: Context) {
++
++    private val prefs = context.getSharedPreferences("mouse_trap", Context.MODE_PRIVATE)
++    private val _settings = MutableStateFlow(load())
++    val settings: StateFlow<MouseTrapSettings> = _settings
++
++    fun update(transform: (MouseTrapSettings) -> MouseTrapSettings) {
++        val newSettings = transform(_settings.value)
++        save(newSettings)
++        _settings.value = newSettings
++    }
++
++    private fun load(): MouseTrapSettings {
++        val defaults = MouseTrapSettings()
++        return MouseTrapSettings(
++            trapKeyId = prefs.getInt(TRAP_KEY, defaults.trapKeyId),
++            mouseSpeed = prefs.getFloat(MOUSE_SPEED, defaults.mouseSpeed),
++            invertWheel = prefs.getBoolean(INVERT_WHEEL, defaults.invertWheel),
++            buttonMap = prefs.getString(BUTTON_MAP, null)
++                ?.split(",")?.mapNotNull { it.toIntOrNull() }
++                ?.takeIf { it.size == 3 }
++                ?: defaults.buttonMap,
++            keyRemaps = prefs.getString(KEY_REMAPS, null)
++                ?.split(";")
++                ?.mapNotNull { entry ->
++                    val parts = entry.split(":")
++                    val from = parts.getOrNull(0)?.toIntOrNull()
++                    val to = parts.getOrNull(1)?.toIntOrNull()
++                    if (from != null && to != null) from to to else null
++                }
++                ?.toMap()
++                ?: defaults.keyRemaps
++        )
++    }
++
++    private fun save(settings: MouseTrapSettings) {
++        prefs.edit()
++            .putInt(TRAP_KEY, settings.trapKeyId)
++            .putFloat(MOUSE_SPEED, settings.mouseSpeed)
++            .putBoolean(INVERT_WHEEL, settings.invertWheel)
++            .putString(BUTTON_MAP, settings.buttonMap.joinToString(","))
++            .putString(KEY_REMAPS, settings.keyRemaps.entries.joinToString(";") { "${it.key}:${it.value}" })
++            .apply()
++    }
++
++    companion object {
++        private const val TRAP_KEY = "trap_key"
++        private const val MOUSE_SPEED = "mouse_speed"
++        private const val INVERT_WHEEL = "invert_wheel"
++        private const val BUTTON_MAP = "button_map"
++        private const val KEY_REMAPS = "key_remaps"
++
++        @Volatile
++        private var instance: MouseTrapSettingsStore? = null
++
++        fun get(context: Context): MouseTrapSettingsStore =
++            instance ?: synchronized(this) {
++                instance ?: MouseTrapSettingsStore(context.applicationContext).also { instance = it }
++            }
++    }
++}
+diff --git a/app/src/main/res/values-de/strings.xml b/app/src/main/res/values-de/strings.xml
+index 8a8d4e5..ba7e235 100644
+--- a/app/src/main/res/values-de/strings.xml
++++ b/app/src/main/res/values-de/strings.xml
+@@ -7,4 +7,2 @@
+     <string name="mouse_click_left">Linksklick</string>
+-    <string name="mouse_trap_captured">Maus und Tastatur gefangen. Strg drücken zum Freigeben.</string>
+-    <string name="mouse_trap_released">Maus und Tastatur freigegeben</string>
+     <string name="mouse_click_right">Rechtsklick</string>
+@@ -225,2 +223,28 @@
+     <string name="use_mouse_navigation_by_default">Standardmäßig Mausnavigation verwenden</string>
++    <string name="mouse_trap">Mouse Trap</string>
++    <string name="mouse_trap_open_remote">Klassische Fernbedienung</string>
++    <string name="mouse_trap_description">Schließ eine Maus und eine Tastatur ans Handy an. Solange sie gefangen sind, gehen alle Eingaben an das verbundene Gerät. %1$s fängt sie und gibt sie wieder frei.</string>
++    <string name="mouse_trap_start">Maus und Tastatur fangen</string>
++    <string name="mouse_trap_captured">Maus und Tastatur gefangen. %1$s drücken zum Freigeben.</string>
++    <string name="mouse_trap_released">Maus und Tastatur freigegeben</string>
++    <string name="mouse_trap_trap_key">Fangtaste</string>
++    <string name="mouse_trap_trap_key_description">Fängt Maus und Tastatur und gibt sie frei</string>
++    <string name="mouse_trap_press_trap_key">Drück die Taste, die Maus und Tastatur fangen und freigeben soll.</string>
++    <string name="mouse_trap_mouse_speed">Geschwindigkeit: x%1$.2f</string>
++    <string name="mouse_trap_invert_wheel">Mausrad umkehren</string>
++    <string name="mouse_trap_button_left">Linke Taste</string>
++    <string name="mouse_trap_button_right">Rechte Taste</string>
++    <string name="mouse_trap_button_middle">Mittlere Taste</string>
++    <string name="mouse_trap_send_left">Linksklick</string>
++    <string name="mouse_trap_send_right">Rechtsklick</string>
++    <string name="mouse_trap_send_middle">Mittelklick</string>
++    <string name="mouse_trap_key_disabled">Aus</string>
++    <string name="mouse_trap_key_remapping">Tastatur-Belegung</string>
++    <string name="mouse_trap_no_remapping">Keine Tasten umbelegt.</string>
++    <string name="mouse_trap_add_remapping">Taste umbelegen</string>
++    <string name="mouse_trap_delete_remapping">Entfernen</string>
++    <string name="mouse_trap_press_source_key">Drück die Taste, die du umbelegen willst.</string>
++    <string name="mouse_trap_press_target_key">Drück die Taste, die %1$s stattdessen senden soll.</string>
++    <string name="mouse_trap_disable_key">Taste deaktivieren</string>
++    <string name="mouse_trap_reset">Auf Standard zurücksetzen</string>
+ </resources>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 4abc298..6f3cdd1 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -223,4 +223,2 @@
+     <string name="mouse_click_left">Click left</string>
+-    <string name="mouse_trap_captured">Mouse and keyboard captured. Press Ctrl to release them.</string>
+-    <string name="mouse_trap_released">Mouse and keyboard released</string>
+     <string name="mouse_click_right">Click right</string>
+@@ -334,2 +332,28 @@
+ 
++    <string name="mouse_trap">Mouse Trap</string>
++    <string name="mouse_trap_open_remote">Classic remote</string>
++    <string name="mouse_trap_description">Connect a mouse and keyboard to the phone. While they are trapped, all their input goes to the connected device. Press %1$s to trap and release them.</string>
++    <string name="mouse_trap_start">Trap mouse and keyboard</string>
++    <string name="mouse_trap_captured">Mouse and keyboard captured. Press %1$s to release them.</string>
++    <string name="mouse_trap_released">Mouse and keyboard released</string>
++    <string name="mouse_trap_trap_key">Trap key</string>
++    <string name="mouse_trap_trap_key_description">Traps and releases mouse and keyboard</string>
++    <string name="mouse_trap_press_trap_key">Press the key that should trap and release the mouse and keyboard.</string>
++    <string name="mouse_trap_mouse_speed">Speed: x%1$.2f</string>
++    <string name="mouse_trap_invert_wheel">Invert scroll wheel</string>
++    <string name="mouse_trap_button_left">Left button</string>
++    <string name="mouse_trap_button_right">Right button</string>
++    <string name="mouse_trap_button_middle">Middle button</string>
++    <string name="mouse_trap_send_left">Left click</string>
++    <string name="mouse_trap_send_right">Right click</string>
++    <string name="mouse_trap_send_middle">Middle click</string>
++    <string name="mouse_trap_key_disabled">Disabled</string>
++    <string name="mouse_trap_key_remapping">Keyboard remapping</string>
++    <string name="mouse_trap_no_remapping">No keys remapped.</string>
++    <string name="mouse_trap_add_remapping">Remap a key</string>
++    <string name="mouse_trap_delete_remapping">Remove</string>
++    <string name="mouse_trap_press_source_key">Press the key you want to remap.</string>
++    <string name="mouse_trap_press_target_key">Press the key that %1$s should send instead.</string>
++    <string name="mouse_trap_disable_key">Disable key</string>
++    <string name="mouse_trap_reset">Reset to defaults</string>
+ </resources>
