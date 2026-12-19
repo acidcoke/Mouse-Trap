@@ -6,20 +6,19 @@ Subject: [PATCH] bluetooth thread
 
 diff --git a/app/src/main/java/com/atharok/btremote/common/utils/BluetoothThread.kt b/app/src/main/java/com/atharok/btremote/common/utils/BluetoothThread.kt
 new file mode 100644
-index 0000000..199875f
+index 0000000..0633560
 --- /dev/null
 +++ b/app/src/main/java/com/atharok/btremote/common/utils/BluetoothThread.kt
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,19 @@
 +package com.atharok.btremote.common.utils
 +
 +import java.util.concurrent.ExecutorService
 +import java.util.concurrent.Executors
 +
 +/**
-+ * Single background thread for the slow Bluetooth calls (starting, registering and stopping the HID
-+ * profile). They are calls into the system's Bluetooth service and can block for a long time, e.g.
-+ * while the Bluetooth stack is busy at startup; on the UI thread that froze the app. One thread
-+ * keeps them in order (start, register, stop).
++ * Background thread for the slow Bluetooth calls at startup (getting the HID profile and
++ * registering the app). They are calls into the system's Bluetooth service and can block for a
++ * long time while the Bluetooth stack is busy; on the UI thread that froze the app.
 + */
 +object BluetoothThread {
 +    private val executor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
@@ -31,18 +30,48 @@ index 0000000..199875f
 +    }
 +}
 diff --git a/app/src/main/java/com/atharok/btremote/data/bluetooth/BluetoothHidCore.kt b/app/src/main/java/com/atharok/btremote/data/bluetooth/BluetoothHidCore.kt
-index 2e2ec96..b425504 100644
+index 2e2ec96..439613b 100644
 --- a/app/src/main/java/com/atharok/btremote/data/bluetooth/BluetoothHidCore.kt
 +++ b/app/src/main/java/com/atharok/btremote/data/bluetooth/BluetoothHidCore.kt
 @@ -10,2 +10,3 @@ import android.content.Context
  import androidx.annotation.RequiresPermission
 +import com.atharok.btremote.common.utils.BluetoothThread
  import com.atharok.btremote.common.utils.DELAY_BETWEEN_KEY_PRESSES_IN_MILLIS
-@@ -28,2 +29,3 @@ class BluetoothHidCore(
+@@ -28,4 +29,14 @@ class BluetoothHidCore(
  ) {
 +    @Volatile
      private var bluetoothHidDevice: BluetoothHidDevice? = null
-@@ -62,11 +64,14 @@ class BluetoothHidCore(
+ 
++    // Increased on every stop, so that a start or registration still queued on the Bluetooth
++    // thread is skipped instead of registering the app after it was stopped.
++    @Volatile
++    private var profileGeneration = 0
++
++    // Generation in which the HID profile was last requested.
++    @Volatile
++    private var requestedProfileGeneration = -1
++
+     private val _isBluetoothServiceRunning: MutableStateFlow<Boolean> = MutableStateFlow(false)
+@@ -42,6 +53,17 @@ class BluetoothHidCore(
+         this.autoConnectDeviceAddress = autoConnectDeviceAddress
+-        adapter?.getProfileProxy(context, serviceListener, BluetoothProfile.HID_DEVICE)
++        // Off the UI thread: Bluetooth calls can block for a long time while the stack is busy.
++        val generation = profileGeneration
++        BluetoothThread.execute {
++            if (generation == profileGeneration) {
++                requestedProfileGeneration = generation
++                adapter?.getProfileProxy(context, serviceListener, BluetoothProfile.HID_DEVICE)
++            }
++        }
+     }
+ 
++    // Stays on the calling (UI) thread: it runs when the service is destroyed, and the app has to
++    // be unregistered before the process may be killed, or the registration is left behind in the
++    // system and the next start fails.
+     fun stopBluetoothHidProfile() {
++        profileGeneration++
+         bluetoothHidDevice?.let { hidDevice ->
+@@ -62,11 +84,21 @@ class BluetoothHidCore(
          override fun onServiceConnected(i: Int, bluetoothProfile: BluetoothProfile?) {
 -            if(i == BluetoothProfile.HID_DEVICE) {
 -                bluetoothHidDevice = bluetoothProfile as? BluetoothHidDevice?
@@ -50,13 +79,20 @@ index 2e2ec96..b425504 100644
 -                    if (checkBluetoothConnectPermission(context)) {
 -                        _isBluetoothHidProfileRegistered.value = hidDevice.registerApp(hidSettings, null, null, Runnable::run, callback)
 -                    }
++            // Stopped since the profile was requested: don't register, just release the profile.
++            if (requestedProfileGeneration != profileGeneration) {
++                bluetoothProfile?.let { adapter?.closeProfileProxy(i, it) }
++                return
++            }
 +            val hidDevice: BluetoothHidDevice? =
 +                if (i == BluetoothProfile.HID_DEVICE) bluetoothProfile as? BluetoothHidDevice? else null
 +            if (hidDevice != null) bluetoothHidDevice = hidDevice
 +            // This callback runs on the UI thread; registering can block, so do it on the
 +            // Bluetooth thread. "Running" is only set once the registration result is known, so
 +            // the "failed to register" dialog doesn't flash in between.
++            val generation = profileGeneration
 +            BluetoothThread.execute {
++                if (generation != profileGeneration) return@execute
 +                if (hidDevice != null && checkBluetoothConnectPermission(context)) {
 +                    _isBluetoothHidProfileRegistered.value = hidDevice.registerApp(hidSettings, null, null, Runnable::run, callback)
                  }
@@ -64,35 +100,7 @@ index 2e2ec96..b425504 100644
              }
 -            _isBluetoothServiceRunning.value = true
          }
-@@ -98,2 +103,3 @@ class BluetoothHidCore(
+@@ -98,2 +130,3 @@ class BluetoothHidCore(
  
 +    @Volatile
      private var bluetoothDevice: BluetoothDevice? = null
-diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/BluetoothHidService.kt b/app/src/main/java/com/atharok/btremote/presentation/services/BluetoothHidService.kt
-index 7649c06..65800ce 100644
---- a/app/src/main/java/com/atharok/btremote/presentation/services/BluetoothHidService.kt
-+++ b/app/src/main/java/com/atharok/btremote/presentation/services/BluetoothHidService.kt
-@@ -2,2 +2,3 @@ package com.atharok.btremote.presentation.services
- 
-+import com.atharok.btremote.common.utils.BluetoothThread
- import android.app.Notification
-@@ -92,5 +93,13 @@ class BluetoothHidService : Service() {
-             startForeground(NOTIFICATION_ID, createNotification())
--            startBluetoothHidProfile()
-         } catch (exception: Exception) {
-             stopSelf()
-+            return super.onStartCommand(intent, flags, startId)
-+        }
-+        // Off the UI thread: the Bluetooth calls can block for a long time.
-+        BluetoothThread.execute {
-+            try {
-+                startBluetoothHidProfile()
-+            } catch (exception: Exception) {
-+                stopSelf()
-+            }
-         }
-@@ -213,3 +222,3 @@ class BluetoothHidService : Service() {
-         job = null
--        useCase.stopHidProfile()
-+        BluetoothThread.execute { useCase.stopHidProfile() }
-     }
