@@ -5,7 +5,7 @@ Subject: [PATCH] mouse trap
 
 
 diff --git a/app/src/main/java/com/atharok/btremote/presentation/viewmodel/RemoteViewModel.kt b/app/src/main/java/com/atharok/btremote/presentation/viewmodel/RemoteViewModel.kt
-index 4fc509c..bdd06d7 100644
+index 4fc509c..be771c2 100644
 --- a/app/src/main/java/com/atharok/btremote/presentation/viewmodel/RemoteViewModel.kt
 +++ b/app/src/main/java/com/atharok/btremote/presentation/viewmodel/RemoteViewModel.kt
 @@ -55,2 +55,23 @@ class RemoteViewModel(
@@ -17,7 +17,7 @@ index 4fc509c..bdd06d7 100644
 +    private var trapRemainderY = 0f
 +    private var trapRemainderWheel = 0f
 +
-+    val sendTrappedMouseReport: (Int, Float, Float, Float) -> Unit = { buttons, x, y, wheel ->
++    val sendTrappedMouseReport: (Int, Float, Float, Float) -> Boolean = { buttons, x, y, wheel ->
 +        val totalX = x + trapRemainderX
 +        val totalY = y + trapRemainderY
 +        val totalWheel = wheel + trapRemainderWheel
@@ -33,7 +33,7 @@ index 4fc509c..bdd06d7 100644
 +
      // Keyboard
 diff --git a/app/src/main/java/com/atharok/btremote/ui/screens/RemoteScreen.kt b/app/src/main/java/com/atharok/btremote/ui/screens/RemoteScreen.kt
-index b1cd4e6..a0fe1ee 100644
+index b1cd4e6..1202e92 100644
 --- a/app/src/main/java/com/atharok/btremote/ui/screens/RemoteScreen.kt
 +++ b/app/src/main/java/com/atharok/btremote/ui/screens/RemoteScreen.kt
 @@ -4,2 +4,3 @@ import android.bluetooth.BluetoothHidDevice
@@ -44,7 +44,7 @@ index b1cd4e6..a0fe1ee 100644
  import com.atharok.btremote.ui.views.remoteNavigation.RemoteSwipeNavigation
 +import com.atharok.btremote.ui.views.mouse.MouseTrapHandler
  import org.koin.androidx.compose.koinViewModel
-@@ -104,2 +106,19 @@ fun RemoteScreen(
+@@ -104,2 +106,24 @@ fun RemoteScreen(
  
 +    // Mouse trap
 +    var isMouseTrapped: Boolean by remember { mutableStateOf(false) }
@@ -53,29 +53,35 @@ index b1cd4e6..a0fe1ee 100644
 +        onTrappedChange = { trapped ->
 +            if (trapped != isMouseTrapped) {
 +                isMouseTrapped = trapped
-+                Toast.makeText(
-+                    context,
-+                    if (trapped) R.string.mouse_trap_captured else R.string.mouse_trap_released,
-+                    Toast.LENGTH_SHORT
-+                ).show()
++                if (trapped) {
++                    Toast.makeText(context, R.string.mouse_trap_captured, Toast.LENGTH_SHORT).show()
++                }
 +            }
 +        },
-+        sendMouseReport = remoteViewModel.sendTrappedMouseReport
++        sendMouseReport = remoteViewModel.sendTrappedMouseReport,
++        onReleased = { receivedEvents, sentReports ->
++            Toast.makeText(
++                context,
++                context.getString(R.string.mouse_trap_released, receivedEvents, sentReports),
++                Toast.LENGTH_LONG
++            ).show()
++        }
 +    )
 +
      PhysicalVolumeButtonsHandler(
 diff --git a/app/src/main/java/com/atharok/btremote/ui/views/mouse/MouseTrap.kt b/app/src/main/java/com/atharok/btremote/ui/views/mouse/MouseTrap.kt
 new file mode 100644
-index 0000000..7d62f08
+index 0000000..2fdaa0e
 --- /dev/null
 +++ b/app/src/main/java/com/atharok/btremote/ui/views/mouse/MouseTrap.kt
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,139 @@
 +package com.atharok.btremote.ui.views.mouse
 +
 +import android.view.InputDevice
 +import android.view.KeyEvent
 +import android.view.MotionEvent
 +import android.view.View
++import android.view.ViewGroup
 +import android.view.ViewTreeObserver
 +import androidx.compose.runtime.Composable
 +import androidx.compose.runtime.DisposableEffect
@@ -83,6 +89,7 @@ index 0000000..7d62f08
 +import androidx.compose.runtime.rememberUpdatedState
 +import androidx.compose.ui.platform.LocalView
 +import androidx.core.view.ViewCompat
++import androidx.core.view.doOnLayout
 +
 +private const val CTRL_DEBOUNCE_MILLIS = 400L
 +
@@ -95,12 +102,14 @@ index 0000000..7d62f08
 +fun MouseTrapHandler(
 +    isTrapped: Boolean,
 +    onTrappedChange: (Boolean) -> Unit,
-+    sendMouseReport: (buttons: Int, x: Float, y: Float, wheel: Float) -> Unit,
++    sendMouseReport: (buttons: Int, x: Float, y: Float, wheel: Float) -> Boolean,
++    onReleased: (receivedEvents: Int, sentReports: Int) -> Unit,
 +    view: View = LocalView.current
 +) {
 +    val currentIsTrapped by rememberUpdatedState(isTrapped)
 +    val currentOnTrappedChange by rememberUpdatedState(onTrappedChange)
 +    val currentSendMouseReport by rememberUpdatedState(sendMouseReport)
++    val currentOnReleased by rememberUpdatedState(onReleased)
 +
 +    // Ctrl toggles the trap. It only counts if no other key was pressed while Ctrl was held, so
 +    // shortcuts like Ctrl+C don't toggle it. A bouncing Ctrl key sends a second press right after
@@ -139,10 +148,23 @@ index 0000000..7d62f08
 +
 +    DisposableEffect(view, isTrapped) {
 +        if (!isTrapped) return@DisposableEffect onDispose {}
++        val root = view.rootView as? ViewGroup ?: return@DisposableEffect onDispose {}
 +
 +        var buttons = 0
-+        val capturedPointerListener = View.OnCapturedPointerListener { _, event ->
-+            if (!event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) return@OnCapturedPointerListener false
++        var receivedEvents = 0
++        var sentReports = 0
++
++        // Android delivers captured mouse events only along the focus chain, and Compose often has
++        // nothing focused (e.g. in touch mode), so the events would go nowhere. Instead, a plain
++        // invisible view is added to the window while the mouse is trapped; it takes the focus
++        // and receives the events. (Ctrl still arrives: unhandled keys reach every listener.)
++        val trapView = View(view.context).apply {
++            isFocusable = true
++            isFocusableInTouchMode = true
++        }
++        trapView.setOnCapturedPointerListener { _, event ->
++            receivedEvents++
++            if (!event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) return@setOnCapturedPointerListener false
 +
 +            // Android's button bits (primary 1, secondary 2, tertiary 4) match the HID report.
 +            buttons = event.buttonState and (
@@ -163,28 +185,17 @@ index 0000000..7d62f08
 +                dx += event.x
 +                dy += event.y
 +            }
-+            currentSendMouseReport(buttons, dx, dy, wheel)
++            if (currentSendMouseReport(buttons, dx, dy, wheel)) sentReports++
 +            true
 +        }
-+
-+        // Android delivers captured mouse events only to the view that has keyboard focus, so the
-+        // listener has to sit on that view, and follow it if the focus moves.
-+        var target: View? = null
-+        fun attachListenerTo(newTarget: View) {
-+            if (newTarget === target) return
-+            target?.setOnCapturedPointerListener(null)
-+            newTarget.setOnCapturedPointerListener(capturedPointerListener)
-+            target = newTarget
++        root.addView(trapView, ViewGroup.LayoutParams(1, 1))
++        // The view can only take the focus once it has been laid out.
++        trapView.doOnLayout {
++            if (trapView.isAttachedToWindow) {
++                trapView.requestFocus()
++                trapView.requestPointerCapture()
++            }
 +        }
-+        if (view.rootView.findFocus() == null) {
-+            view.isFocusableInTouchMode = true
-+            view.requestFocus()
-+        }
-+        attachListenerTo(view.rootView.findFocus() ?: view)
-+        val focusChangeListener = ViewTreeObserver.OnGlobalFocusChangeListener { _, newFocus ->
-+            attachListenerTo(newFocus ?: view)
-+        }
-+        view.viewTreeObserver.addOnGlobalFocusChangeListener(focusChangeListener)
 +
 +        // Android drops the capture when the window loses focus (Home, notifications, dialogs...).
 +        val windowFocusListener = ViewTreeObserver.OnWindowFocusChangeListener { hasFocus ->
@@ -192,33 +203,32 @@ index 0000000..7d62f08
 +        }
 +        view.viewTreeObserver.addOnWindowFocusChangeListener(windowFocusListener)
 +
-+        view.requestPointerCapture()
-+
 +        onDispose {
 +            view.viewTreeObserver.removeOnWindowFocusChangeListener(windowFocusListener)
-+            view.viewTreeObserver.removeOnGlobalFocusChangeListener(focusChangeListener)
-+            target?.setOnCapturedPointerListener(null)
-+            view.releasePointerCapture()
++            trapView.setOnCapturedPointerListener(null)
++            trapView.releasePointerCapture()
++            root.removeView(trapView)
 +            // Don't leave a button stuck down on the host.
 +            if (buttons != 0) currentSendMouseReport(0, 0f, 0f, 0f)
++            currentOnReleased(receivedEvents, sentReports)
 +        }
 +    }
 +}
 diff --git a/app/src/main/res/values-de/strings.xml b/app/src/main/res/values-de/strings.xml
-index fc557cf..f490dbb 100644
+index fc557cf..a95f78b 100644
 --- a/app/src/main/res/values-de/strings.xml
 +++ b/app/src/main/res/values-de/strings.xml
 @@ -7,2 +7,4 @@
      <string name="mouse_click_left">Linksklick</string>
 +    <string name="mouse_trap_captured">Maus gefangen. Strg drücken zum Freigeben.</string>
-+    <string name="mouse_trap_released">Maus freigegeben</string>
++    <string name="mouse_trap_released">Maus freigegeben (%1$d Mausereignisse empfangen, %2$d gesendet)</string>
      <string name="mouse_click_right">Rechtsklick</string>
 diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
-index 2b2cb89..5d8b5ed 100644
+index 2b2cb89..2837e72 100644
 --- a/app/src/main/res/values/strings.xml
 +++ b/app/src/main/res/values/strings.xml
 @@ -223,2 +223,4 @@
      <string name="mouse_click_left">Click left</string>
 +    <string name="mouse_trap_captured">Mouse captured. Press Ctrl to release it.</string>
-+    <string name="mouse_trap_released">Mouse released</string>
++    <string name="mouse_trap_released">Mouse released (%1$d mouse events received, %2$d sent)</string>
      <string name="mouse_click_right">Click right</string>
