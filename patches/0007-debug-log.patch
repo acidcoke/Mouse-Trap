@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 19 Dec 2026 18:28:31 +0000
+Subject: [PATCH] debug log
+
+
+diff --git a/app/src/main/java/com/atharok/btremote/common/utils/HidDebugLog.kt b/app/src/main/java/com/atharok/btremote/common/utils/HidDebugLog.kt
+new file mode 100644
+index 0000000..a8dc4eb
+--- /dev/null
++++ b/app/src/main/java/com/atharok/btremote/common/utils/HidDebugLog.kt
+@@ -0,0 +1,60 @@
++package com.atharok.btremote.common.utils
++
++import android.os.Handler
++import android.os.Looper
++import android.os.SystemClock
++import android.util.Log
++import kotlinx.coroutines.flow.MutableStateFlow
++import kotlinx.coroutines.flow.StateFlow
++import kotlinx.coroutines.flow.update
++import java.util.Locale
++
++/**
++ * Temporary diagnostics: a timeline of the Bluetooth HID registration and connection, and of
++ * moments when the UI thread was blocked, shown in the "failed to register" dialog.
++ */
++object HidDebugLog {
++    private const val MAX_LINES = 25
++    private const val STALL_CHECK_INTERVAL_MS = 100L
++    private const val STALL_THRESHOLD_MS = 250L
++
++    private val startTime = SystemClock.uptimeMillis()
++    private val _lines = MutableStateFlow<List<String>>(emptyList())
++    val lines: StateFlow<List<String>> = _lines
++
++    fun log(message: String) {
++        val seconds = (SystemClock.uptimeMillis() - startTime) / 1000f
++        val thread = if (Looper.myLooper() == Looper.getMainLooper()) "UI" else Thread.currentThread().name
++        val line = String.format(Locale.ROOT, "%6.2fs [%s] %s", seconds, thread, message)
++        Log.d("MouseTrapDebug", line)
++        _lines.update { (it + line).takeLast(MAX_LINES) }
++    }
++
++    /** Runs [block], logging its result and how long it took. */
++    fun <T> timed(name: String, block: () -> T): T {
++        val start = SystemClock.uptimeMillis()
++        val result = block()
++        log("$name -> $result (${SystemClock.uptimeMillis() - start} ms)")
++        return result
++    }
++
++    private var isWatchdogStarted = false
++
++    /** Logs every time the UI thread was blocked for longer than [STALL_THRESHOLD_MS]. */
++    fun startUiWatchdog() {
++        if (isWatchdogStarted) return
++        isWatchdogStarted = true
++        val handler = Handler(Looper.getMainLooper())
++        var lastTick = SystemClock.uptimeMillis()
++        val tick = object : Runnable {
++            override fun run() {
++                val now = SystemClock.uptimeMillis()
++                val blocked = now - lastTick - STALL_CHECK_INTERVAL_MS
++                if (blocked > STALL_THRESHOLD_MS) log("UI thread blocked for $blocked ms")
++                lastTick = now
++                handler.postDelayed(this, STALL_CHECK_INTERVAL_MS)
++            }
++        }
++        handler.postDelayed(tick, STALL_CHECK_INTERVAL_MS)
++    }
++}
+diff --git a/app/src/main/java/com/atharok/btremote/data/bluetooth/BluetoothHidCore.kt b/app/src/main/java/com/atharok/btremote/data/bluetooth/BluetoothHidCore.kt
+index 2e2ec96..7e1c2d7 100644
+--- a/app/src/main/java/com/atharok/btremote/data/bluetooth/BluetoothHidCore.kt
++++ b/app/src/main/java/com/atharok/btremote/data/bluetooth/BluetoothHidCore.kt
+@@ -11,2 +11,3 @@ import androidx.annotation.RequiresPermission
+ import com.atharok.btremote.common.utils.DELAY_BETWEEN_KEY_PRESSES_IN_MILLIS
++import com.atharok.btremote.common.utils.HidDebugLog
+ import com.atharok.btremote.common.utils.KEYBOARD_REPORT_ID
+@@ -42,3 +43,6 @@ class BluetoothHidCore(
+         this.autoConnectDeviceAddress = autoConnectDeviceAddress
+-        adapter?.getProfileProxy(context, serviceListener, BluetoothProfile.HID_DEVICE)
++        HidDebugLog.log("start HID profile (auto-connect: ${autoConnectDeviceAddress.ifEmpty { "none" }})")
++        HidDebugLog.timed("getProfileProxy") {
++            adapter?.getProfileProxy(context, serviceListener, BluetoothProfile.HID_DEVICE)
++        }
+     }
+@@ -46,2 +50,3 @@ class BluetoothHidCore(
+     fun stopBluetoothHidProfile() {
++        HidDebugLog.log("stop HID profile")
+         bluetoothHidDevice?.let { hidDevice ->
+@@ -62,2 +67,3 @@ class BluetoothHidCore(
+         override fun onServiceConnected(i: Int, bluetoothProfile: BluetoothProfile?) {
++            HidDebugLog.log("onServiceConnected(profile $i)")
+             if(i == BluetoothProfile.HID_DEVICE) {
+@@ -66,3 +72,5 @@ class BluetoothHidCore(
+                     if (checkBluetoothConnectPermission(context)) {
+-                        _isBluetoothHidProfileRegistered.value = hidDevice.registerApp(hidSettings, null, null, Runnable::run, callback)
++                        _isBluetoothHidProfileRegistered.value = HidDebugLog.timed("registerApp") {
++                            hidDevice.registerApp(hidSettings, null, null, Runnable::run, callback)
++                        }
+                     }
+@@ -73,3 +81,5 @@ class BluetoothHidCore(
+ 
+-        override fun onServiceDisconnected(i: Int) {}
++        override fun onServiceDisconnected(i: Int) {
++            HidDebugLog.log("onServiceDisconnected(profile $i)")
++        }
+     }
+@@ -82,2 +92,3 @@ class BluetoothHidCore(
+             super.onAppStatusChanged(pluggedDevice, registered)
++            HidDebugLog.log("onAppStatusChanged(registered=$registered, plugged=${pluggedDevice?.address})")
+             _isBluetoothHidProfileRegistered.value = registered
+@@ -90,2 +101,3 @@ class BluetoothHidCore(
+             super.onConnectionStateChanged(device, state)
++            HidDebugLog.log("onConnectionStateChanged(${device?.address}, state=$state)")
+             if (checkBluetoothConnectPermission(context)) {
+@@ -123,3 +135,3 @@ class BluetoothHidCore(
+         bluetoothDevice?.let {
+-            isConnected = hidDevice.connect(it)
++            isConnected = HidDebugLog.timed("connect(${it.address})") { hidDevice.connect(it) }
+         }
+diff --git a/app/src/main/java/com/atharok/btremote/presentation/activities/MainActivity.kt b/app/src/main/java/com/atharok/btremote/presentation/activities/MainActivity.kt
+index 2f59f49..5151669 100644
+--- a/app/src/main/java/com/atharok/btremote/presentation/activities/MainActivity.kt
++++ b/app/src/main/java/com/atharok/btremote/presentation/activities/MainActivity.kt
+@@ -3,2 +3,3 @@ package com.atharok.btremote.presentation.activities
+ import android.os.Bundle
++import com.atharok.btremote.common.utils.HidDebugLog
+ import androidx.activity.ComponentActivity
+@@ -11,2 +12,4 @@ class MainActivity : ComponentActivity() {
+         super.onCreate(savedInstanceState)
++        HidDebugLog.log("MainActivity.onCreate")
++        HidDebugLog.startUiWatchdog()
+         enableEdgeToEdge()
+diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/BluetoothHidService.kt b/app/src/main/java/com/atharok/btremote/presentation/services/BluetoothHidService.kt
+index 7649c06..766f289 100644
+--- a/app/src/main/java/com/atharok/btremote/presentation/services/BluetoothHidService.kt
++++ b/app/src/main/java/com/atharok/btremote/presentation/services/BluetoothHidService.kt
+@@ -2,2 +2,3 @@ package com.atharok.btremote.presentation.services
+ 
++import com.atharok.btremote.common.utils.HidDebugLog
+ import android.app.Notification
+@@ -78,2 +79,3 @@ class BluetoothHidService : Service() {
+     override fun onDestroy() {
++        HidDebugLog.log("service onDestroy")
+         stopBluetoothHidProfile()
+@@ -90,2 +92,3 @@ class BluetoothHidService : Service() {
+     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
++        HidDebugLog.log("service onStartCommand(startId=$startId)")
+         try {
+diff --git a/app/src/main/java/com/atharok/btremote/ui/components/AlertDialog.kt b/app/src/main/java/com/atharok/btremote/ui/components/AlertDialog.kt
+index c12e103..f2833e9 100644
+--- a/app/src/main/java/com/atharok/btremote/ui/components/AlertDialog.kt
++++ b/app/src/main/java/com/atharok/btremote/ui/components/AlertDialog.kt
+@@ -70,5 +70,7 @@ fun SimpleDialog(
+         content = {
+-            TextNormal(
+-                text = dialogText
+-            )
++            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
++                TextNormal(
++                    text = dialogText
++                )
++            }
+         },
+diff --git a/app/src/main/java/com/atharok/btremote/ui/screens/DevicesSelectionScreen.kt b/app/src/main/java/com/atharok/btremote/ui/screens/DevicesSelectionScreen.kt
+index 182ba46..2a59611 100644
+--- a/app/src/main/java/com/atharok/btremote/ui/screens/DevicesSelectionScreen.kt
++++ b/app/src/main/java/com/atharok/btremote/ui/screens/DevicesSelectionScreen.kt
+@@ -2,2 +2,3 @@ package com.atharok.btremote.ui.screens
+ 
++import com.atharok.btremote.common.utils.HidDebugLog
+ import android.bluetooth.BluetoothHidDevice
+@@ -97,2 +98,4 @@ fun DevicesSelectionScreen(
+ 
++    val hidDebugLog: List<String> by HidDebugLog.lines.collectAsStateWithLifecycle()
++
+     // If the service isn't started and Bluetooth is enabled, we start the service.
+@@ -162,3 +165,4 @@ fun DevicesSelectionScreen(
+                         dialogTitle = stringResource(id = R.string.error),
+-                        dialogText = stringResource(id = R.string.bluetooth_failed_to_register_app_message)
++                        dialogText = stringResource(id = R.string.bluetooth_failed_to_register_app_message) +
++                                "\n\nDiagnose:\n" + hidDebugLog.joinToString("\n")
+                     )
