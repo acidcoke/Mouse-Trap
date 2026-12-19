@@ -5,60 +5,79 @@ Subject: [PATCH] mouse latency
 
 
 diff --git a/app/src/main/java/com/atharok/btremote/common/utils/Constants.kt b/app/src/main/java/com/atharok/btremote/common/utils/Constants.kt
-index 03fdb45..1df9072 100644
+index 03fdb45..2df5896 100644
 --- a/app/src/main/java/com/atharok/btremote/common/utils/Constants.kt
 +++ b/app/src/main/java/com/atharok/btremote/common/utils/Constants.kt
-@@ -24,2 +24,5 @@ const val DEFAULT_MOUSE_SPEED: Float = 1f
+@@ -24,2 +24,9 @@ const val DEFAULT_MOUSE_SPEED: Float = 1f
  const val DEFAULT_MOUSE_SCROLL_SPEED: Float = 1f
 +// Extra gain per px/ms of finger velocity on the touchpad, and its upper bound.
-+const val MOUSE_ACCELERATION: Float = 0.8f
-+const val MOUSE_ACCELERATION_MAX: Float = 4f
++const val MOUSE_ACCELERATION: Float = 0.5f
++const val MOUSE_ACCELERATION_MAX: Float = 2.5f
++// Minimum time between two mouse reports (8 ms = 125 Hz, like a regular Bluetooth mouse).
++const val MOUSE_REPORT_INTERVAL_NANOS: Long = 8_000_000L
++// Mouse report: buttons, X (16 bits, little-endian), Y (16 bits, little-endian), wheel.
++val MOUSE_INPUT_NONE = byteArrayOf(0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
  const val DEFAULT_SHOULD_INVERT_MOUSE_SCROLLING_DIRECTION: Boolean = false
-diff --git a/app/src/main/java/com/atharok/btremote/data/bluetooth/BluetoothHidCore.kt b/app/src/main/java/com/atharok/btremote/data/bluetooth/BluetoothHidCore.kt
-index 2e2ec96..f689d69 100644
---- a/app/src/main/java/com/atharok/btremote/data/bluetooth/BluetoothHidCore.kt
-+++ b/app/src/main/java/com/atharok/btremote/data/bluetooth/BluetoothHidCore.kt
-@@ -5,2 +5,3 @@ import android.bluetooth.BluetoothDevice
- import android.bluetooth.BluetoothHidDevice
-+import android.bluetooth.BluetoothHidDeviceAppQosSettings
- import android.bluetooth.BluetoothHidDeviceAppSdpSettings
-@@ -58,2 +59,14 @@ class BluetoothHidCore(
- 
-+    // Without QoS settings the link runs best-effort and the host may poll it rarely (or let it
-+    // fall into sniff mode), which delays every report. Ask for a guaranteed ~11 ms latency on
-+    // the device -> host channel, like a regular Bluetooth mouse.
-+    private val outQosSettings = BluetoothHidDeviceAppQosSettings(
-+        BluetoothHidDeviceAppQosSettings.SERVICE_GUARANTEED,
-+        800,    // token rate (bytes/s)
-+        9,      // token bucket size (bytes)
-+        0,      // peak bandwidth (0 = unspecified)
-+        11250,  // latency (us)
-+        BluetoothHidDeviceAppQosSettings.MAX // delay variation
-+    )
-+
-     // ---- BluetoothProfile.ServiceListener implementation ----
-@@ -66,3 +79,3 @@ class BluetoothHidCore(
-                     if (checkBluetoothConnectPermission(context)) {
--                        _isBluetoothHidProfileRegistered.value = hidDevice.registerApp(hidSettings, null, null, Runnable::run, callback)
-+                        _isBluetoothHidProfileRegistered.value = hidDevice.registerApp(hidSettings, null, outQosSettings, Runnable::run, callback)
-                     }
+@@ -109,4 +116,11 @@ val bluetoothHidDescriptor = byteArrayOf(
+     0x05.toByte(), 0x01.toByte(),                    //     Usage Page (Generic Desktop)
++    // X and Y are 16 bits, so any movement fits in a single report instead of being split
++    // into many 8-bit (-127..127) reports.
+     0x09.toByte(), 0x30.toByte(),                    //     Usage (X)
+     0x09.toByte(), 0x31.toByte(),                    //     Usage (Y)
++    0x16.toByte(), 0x01.toByte(), 0x80.toByte(),     //     Logical Minimum (-32767)
++    0x26.toByte(), 0xFF.toByte(), 0x7F.toByte(),     //     Logical Maximum (32767)
++    0x75.toByte(), 0x10.toByte(),                    //     Report Size (16)
++    0x95.toByte(), 0x02.toByte(),                    //     Report Count (2)
++    0x81.toByte(), 0x06.toByte(),                    //     Input (Data,Variable,Relative)
+     0x09.toByte(), 0x38.toByte(),                    //     Usage (Wheel)
+@@ -115,3 +129,3 @@ val bluetoothHidDescriptor = byteArrayOf(
+     0x75.toByte(), 0x08.toByte(),                    //     Report Size (8)
+-    0x95.toByte(), 0x03.toByte(),                    //     Report Count (3)
++    0x95.toByte(), 0x01.toByte(),                    //     Report Count (1)
+     0x81.toByte(), 0x06.toByte(),                    //     Input (Data,Variable,Relative)
+diff --git a/app/src/main/java/com/atharok/btremote/domain/entities/remoteInput/PhysicalVolumeButtonAction.kt b/app/src/main/java/com/atharok/btremote/domain/entities/remoteInput/PhysicalVolumeButtonAction.kt
+index a9ee0dd..8488377 100644
+--- a/app/src/main/java/com/atharok/btremote/domain/entities/remoteInput/PhysicalVolumeButtonAction.kt
++++ b/app/src/main/java/com/atharok/btremote/domain/entities/remoteInput/PhysicalVolumeButtonAction.kt
+@@ -5,2 +5,3 @@ import com.atharok.btremote.R
+ import com.atharok.btremote.common.utils.KEYBOARD_REPORT_ID
++import com.atharok.btremote.common.utils.MOUSE_INPUT_NONE
+ import com.atharok.btremote.common.utils.MOUSE_REPORT_ID
+@@ -84,4 +85,4 @@ enum class PhysicalVolumeButtonAction(
+         hidReportId = MOUSE_REPORT_ID,
+-        pressedBytes = byteArrayOf(MouseAction.MOUSE_CLICK_LEFT.byte, 0x00, 0x00, 0x00),
+-        releasedBytes = byteArrayOf(MouseAction.NONE.byte, 0x00, 0x00, 0x00)
++        pressedBytes = byteArrayOf(MouseAction.MOUSE_CLICK_LEFT.byte, 0x00, 0x00, 0x00, 0x00, 0x00),
++        releasedBytes = MOUSE_INPUT_NONE
+     ),
+@@ -90,4 +91,4 @@ enum class PhysicalVolumeButtonAction(
+         hidReportId = MOUSE_REPORT_ID,
+-        pressedBytes = byteArrayOf(MouseAction.MOUSE_CLICK_RIGHT.byte, 0x00, 0x00, 0x00),
+-        releasedBytes = byteArrayOf(MouseAction.NONE.byte, 0x00, 0x00, 0x00)
++        pressedBytes = byteArrayOf(MouseAction.MOUSE_CLICK_RIGHT.byte, 0x00, 0x00, 0x00, 0x00, 0x00),
++        releasedBytes = MOUSE_INPUT_NONE
+     )
 diff --git a/app/src/main/java/com/atharok/btremote/presentation/viewmodel/RemoteViewModel.kt b/app/src/main/java/com/atharok/btremote/presentation/viewmodel/RemoteViewModel.kt
-index 538690b..a4fc11c 100644
+index 538690b..6deb65e 100644
 --- a/app/src/main/java/com/atharok/btremote/presentation/viewmodel/RemoteViewModel.kt
 +++ b/app/src/main/java/com/atharok/btremote/presentation/viewmodel/RemoteViewModel.kt
-@@ -15,3 +15,4 @@ import kotlinx.coroutines.flow.Flow
+@@ -6,2 +6,3 @@ import com.atharok.btremote.common.utils.KEYBOARD_REPORT_ID
+ import com.atharok.btremote.common.utils.MOUSE_REPORT_ID
++import com.atharok.btremote.common.utils.MOUSE_REPORT_INTERVAL_NANOS
+ import com.atharok.btremote.common.utils.REMOTE_REPORT_ID
+@@ -15,3 +16,4 @@ import kotlinx.coroutines.flow.Flow
  import kotlinx.coroutines.launch
 -import kotlin.math.roundToInt
 +import java.util.concurrent.ExecutorService
 +import java.util.concurrent.Executors
  
-@@ -39,7 +40,60 @@ class RemoteViewModel(
+@@ -39,7 +41,78 @@ class RemoteViewModel(
      // Mouse
-+    // Mouse input is accumulated here and sent from a single background thread. Touch events
-+    // arrive faster than Bluetooth can deliver reports; sending each one from the UI thread blocks
-+    // it and lets a backlog build up in the Bluetooth stack, which shows up as cursor lag.
-+    // Instead, all movement that piles up while a report is in flight is merged into the next
-+    // report, and the fractional part of each delta is carried over instead of being rounded away.
++    // Mouse input is accumulated here and sent from a single background thread at a fixed maximum
++    // rate. Touch events can arrive faster than Bluetooth delivers reports; sending each one lets a
++    // backlog build up in the Bluetooth stack, which shows up as cursor lag. Instead, movement is
++    // merged between reports, and the fractional part of each delta is carried over instead of
++    // being rounded away.
 +    private val mouseLock = Any()
 +    private val mouseExecutor: ExecutorService = Executors.newSingleThreadExecutor()
 +    private var pendingMouseX = 0f
@@ -75,9 +94,12 @@ index 538690b..a4fc11c 100644
 -        val bytes: ByteArray = byteArrayOf(input.byte, xInt.toByte(), yInt.toByte(), wheel.roundToInt().toByte())
 -        sendReport(MOUSE_REPORT_ID, bytes)
 +        synchronized(mouseLock) {
-+            pendingMouseX += x
-+            pendingMouseY += y
-+            pendingMouseWheel += wheel
++            // Ignore NaN/infinite values (e.g. from a sensor glitch): they would never drain.
++            if (x.isFinite() && y.isFinite() && wheel.isFinite()) {
++                pendingMouseX += x
++                pendingMouseY += y
++                pendingMouseWheel += wheel
++            }
 +            // Every button transition is kept, so a quick press + release still sends a click.
 +            if (input.byte != lastQueuedMouseButtons) {
 +                pendingMouseButtons.addLast(input.byte)
@@ -90,26 +112,41 @@ index 538690b..a4fc11c 100644
 +        }
 +    }
 +
++    private var lastMouseReportNanos = 0L
++
 +    private fun flushMouseReports() {
 +        while (true) {
++            // sendReport() only queues the report in the Bluetooth stack and returns at once, so
++            // pace the reports ourselves: everything that arrives in between is merged into the
++            // next one instead of flooding the link (which froze the app and the host's cursor).
++            val waitNanos = lastMouseReportNanos + MOUSE_REPORT_INTERVAL_NANOS - System.nanoTime()
++            if (waitNanos > 0) Thread.sleep(waitNanos / 1_000_000, (waitNanos % 1_000_000).toInt())
++
 +            val bytes: ByteArray
 +            synchronized(mouseLock) {
 +                // toInt() truncates toward zero, so the remainder (< 1 px) stays pending.
-+                val dx = pendingMouseX.toInt().coerceIn(-127, 127)
-+                val dy = pendingMouseY.toInt().coerceIn(-127, 127)
++                val dx = pendingMouseX.toInt().coerceIn(-32767, 32767)
++                val dy = pendingMouseY.toInt().coerceIn(-32767, 32767)
 +                val dWheel = pendingMouseWheel.toInt().coerceIn(-127, 127)
 +                val buttons: Byte? = pendingMouseButtons.removeFirstOrNull()
 +                if (dx == 0 && dy == 0 && dWheel == 0 && buttons == null) {
 +                    isMouseFlushScheduled = false
 +                    return
 +                }
-+                pendingMouseX -= dx
-+                pendingMouseY -= dy
-+                pendingMouseWheel -= dWheel
++                // Carry at most one more report's worth, so nothing can pile up into a long tail.
++                pendingMouseX = (pendingMouseX - dx).coerceIn(-32767f, 32767f)
++                pendingMouseY = (pendingMouseY - dy).coerceIn(-32767f, 32767f)
++                pendingMouseWheel = (pendingMouseWheel - dWheel).coerceIn(-127f, 127f)
 +                if (buttons != null) currentMouseButtons = buttons
-+                bytes = byteArrayOf(currentMouseButtons, dx.toByte(), dy.toByte(), dWheel.toByte())
++                bytes = byteArrayOf(
++                    currentMouseButtons,
++                    dx.toByte(), (dx shr 8).toByte(),
++                    dy.toByte(), (dy shr 8).toByte(),
++                    dWheel.toByte()
++                )
 +            }
 +            sendReport(MOUSE_REPORT_ID, bytes)
++            lastMouseReportNanos = System.nanoTime()
 +        }
 +    }
 +
