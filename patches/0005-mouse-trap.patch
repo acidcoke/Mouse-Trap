@@ -5,7 +5,7 @@ Subject: [PATCH] mouse trap
 
 
 diff --git a/app/src/main/java/com/atharok/btremote/presentation/viewmodel/RemoteViewModel.kt b/app/src/main/java/com/atharok/btremote/presentation/viewmodel/RemoteViewModel.kt
-index 4fc509c..be771c2 100644
+index 4fc509c..bdd06d7 100644
 --- a/app/src/main/java/com/atharok/btremote/presentation/viewmodel/RemoteViewModel.kt
 +++ b/app/src/main/java/com/atharok/btremote/presentation/viewmodel/RemoteViewModel.kt
 @@ -55,2 +55,23 @@ class RemoteViewModel(
@@ -17,7 +17,7 @@ index 4fc509c..be771c2 100644
 +    private var trapRemainderY = 0f
 +    private var trapRemainderWheel = 0f
 +
-+    val sendTrappedMouseReport: (Int, Float, Float, Float) -> Boolean = { buttons, x, y, wheel ->
++    val sendTrappedMouseReport: (Int, Float, Float, Float) -> Unit = { buttons, x, y, wheel ->
 +        val totalX = x + trapRemainderX
 +        val totalY = y + trapRemainderY
 +        val totalWheel = wheel + trapRemainderWheel
@@ -33,7 +33,7 @@ index 4fc509c..be771c2 100644
 +
      // Keyboard
 diff --git a/app/src/main/java/com/atharok/btremote/ui/screens/RemoteScreen.kt b/app/src/main/java/com/atharok/btremote/ui/screens/RemoteScreen.kt
-index b1cd4e6..1202e92 100644
+index b1cd4e6..de8b36f 100644
 --- a/app/src/main/java/com/atharok/btremote/ui/screens/RemoteScreen.kt
 +++ b/app/src/main/java/com/atharok/btremote/ui/screens/RemoteScreen.kt
 @@ -4,2 +4,3 @@ import android.bluetooth.BluetoothHidDevice
@@ -44,7 +44,7 @@ index b1cd4e6..1202e92 100644
  import com.atharok.btremote.ui.views.remoteNavigation.RemoteSwipeNavigation
 +import com.atharok.btremote.ui.views.mouse.MouseTrapHandler
  import org.koin.androidx.compose.koinViewModel
-@@ -104,2 +106,24 @@ fun RemoteScreen(
+@@ -104,2 +106,20 @@ fun RemoteScreen(
  
 +    // Mouse trap
 +    var isMouseTrapped: Boolean by remember { mutableStateOf(false) }
@@ -53,28 +53,111 @@ index b1cd4e6..1202e92 100644
 +        onTrappedChange = { trapped ->
 +            if (trapped != isMouseTrapped) {
 +                isMouseTrapped = trapped
-+                if (trapped) {
-+                    Toast.makeText(context, R.string.mouse_trap_captured, Toast.LENGTH_SHORT).show()
-+                }
++                Toast.makeText(
++                    context,
++                    if (trapped) R.string.mouse_trap_captured else R.string.mouse_trap_released,
++                    Toast.LENGTH_SHORT
++                ).show()
 +            }
 +        },
 +        sendMouseReport = remoteViewModel.sendTrappedMouseReport,
-+        onReleased = { receivedEvents, sentReports ->
-+            Toast.makeText(
-+                context,
-+                context.getString(R.string.mouse_trap_released, receivedEvents, sentReports),
-+                Toast.LENGTH_LONG
-+            ).show()
-+        }
++        sendKeyboardReport = remoteViewModel.sendKeyboardReport
 +    )
 +
      PhysicalVolumeButtonsHandler(
+diff --git a/app/src/main/java/com/atharok/btremote/ui/views/mouse/HidKeyCodes.kt b/app/src/main/java/com/atharok/btremote/ui/views/mouse/HidKeyCodes.kt
+new file mode 100644
+index 0000000..ac030e7
+--- /dev/null
++++ b/app/src/main/java/com/atharok/btremote/ui/views/mouse/HidKeyCodes.kt
+@@ -0,0 +1,81 @@
++package com.atharok.btremote.ui.views.mouse
++
++import android.view.KeyEvent
++
++/** Maps Android key codes from a physical keyboard to USB HID keyboard usages and modifier bits. */
++object HidKeyCodes {
++
++    /** Bit of a modifier key in the first byte of the keyboard report, or 0 if it isn't one. */
++    fun modifierBit(keyCode: Int): Int = when (keyCode) {
++        KeyEvent.KEYCODE_CTRL_LEFT -> 0x01
++        KeyEvent.KEYCODE_SHIFT_LEFT -> 0x02
++        KeyEvent.KEYCODE_ALT_LEFT -> 0x04
++        KeyEvent.KEYCODE_META_LEFT -> 0x08
++        KeyEvent.KEYCODE_CTRL_RIGHT -> 0x10
++        KeyEvent.KEYCODE_SHIFT_RIGHT -> 0x20
++        KeyEvent.KEYCODE_ALT_RIGHT -> 0x40
++        KeyEvent.KEYCODE_META_RIGHT -> 0x80
++        else -> 0
++    }
++
++    /** HID usage of a (non-modifier) key, or 0 if it has none. */
++    fun usage(event: KeyEvent): Int {
++        // Android reports the extra key of ISO keyboards (<> on German ones) as BACKSLASH too;
++        // only its scan code tells it apart.
++        if (event.scanCode == ISO_EXTRA_KEY_SCAN_CODE) return 0x64
++        val keyCode = event.keyCode
++        return when (keyCode) {
++            in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z -> 0x04 + (keyCode - KeyEvent.KEYCODE_A)
++            in KeyEvent.KEYCODE_1..KeyEvent.KEYCODE_9 -> 0x1E + (keyCode - KeyEvent.KEYCODE_1)
++            KeyEvent.KEYCODE_0 -> 0x27
++            in KeyEvent.KEYCODE_F1..KeyEvent.KEYCODE_F12 -> 0x3A + (keyCode - KeyEvent.KEYCODE_F1)
++            in KeyEvent.KEYCODE_NUMPAD_1..KeyEvent.KEYCODE_NUMPAD_9 -> 0x59 + (keyCode - KeyEvent.KEYCODE_NUMPAD_1)
++            else -> USAGES[keyCode] ?: 0
++        }
++    }
++
++    private const val ISO_EXTRA_KEY_SCAN_CODE = 86
++
++    private val USAGES: Map<Int, Int> = mapOf(
++        KeyEvent.KEYCODE_ENTER to 0x28,
++        KeyEvent.KEYCODE_ESCAPE to 0x29,
++        KeyEvent.KEYCODE_DEL to 0x2A, // Backspace
++        KeyEvent.KEYCODE_TAB to 0x2B,
++        KeyEvent.KEYCODE_SPACE to 0x2C,
++        KeyEvent.KEYCODE_MINUS to 0x2D,
++        KeyEvent.KEYCODE_EQUALS to 0x2E,
++        KeyEvent.KEYCODE_LEFT_BRACKET to 0x2F,
++        KeyEvent.KEYCODE_RIGHT_BRACKET to 0x30,
++        KeyEvent.KEYCODE_BACKSLASH to 0x31,
++        KeyEvent.KEYCODE_SEMICOLON to 0x33,
++        KeyEvent.KEYCODE_APOSTROPHE to 0x34,
++        KeyEvent.KEYCODE_GRAVE to 0x35,
++        KeyEvent.KEYCODE_COMMA to 0x36,
++        KeyEvent.KEYCODE_PERIOD to 0x37,
++        KeyEvent.KEYCODE_SLASH to 0x38,
++        KeyEvent.KEYCODE_CAPS_LOCK to 0x39,
++        KeyEvent.KEYCODE_SYSRQ to 0x46, // Print Screen
++        KeyEvent.KEYCODE_SCROLL_LOCK to 0x47,
++        KeyEvent.KEYCODE_BREAK to 0x48, // Pause
++        KeyEvent.KEYCODE_INSERT to 0x49,
++        KeyEvent.KEYCODE_MOVE_HOME to 0x4A,
++        KeyEvent.KEYCODE_PAGE_UP to 0x4B,
++        KeyEvent.KEYCODE_FORWARD_DEL to 0x4C,
++        KeyEvent.KEYCODE_MOVE_END to 0x4D,
++        KeyEvent.KEYCODE_PAGE_DOWN to 0x4E,
++        KeyEvent.KEYCODE_DPAD_RIGHT to 0x4F,
++        KeyEvent.KEYCODE_DPAD_LEFT to 0x50,
++        KeyEvent.KEYCODE_DPAD_DOWN to 0x51,
++        KeyEvent.KEYCODE_DPAD_UP to 0x52,
++        KeyEvent.KEYCODE_NUM_LOCK to 0x53,
++        KeyEvent.KEYCODE_NUMPAD_DIVIDE to 0x54,
++        KeyEvent.KEYCODE_NUMPAD_MULTIPLY to 0x55,
++        KeyEvent.KEYCODE_NUMPAD_SUBTRACT to 0x56,
++        KeyEvent.KEYCODE_NUMPAD_ADD to 0x57,
++        KeyEvent.KEYCODE_NUMPAD_ENTER to 0x58,
++        KeyEvent.KEYCODE_NUMPAD_0 to 0x62,
++        KeyEvent.KEYCODE_NUMPAD_DOT to 0x63,
++        KeyEvent.KEYCODE_MENU to 0x65, // Application / context menu key
++        KeyEvent.KEYCODE_NUMPAD_EQUALS to 0x67,
++    )
++}
 diff --git a/app/src/main/java/com/atharok/btremote/ui/views/mouse/MouseTrap.kt b/app/src/main/java/com/atharok/btremote/ui/views/mouse/MouseTrap.kt
 new file mode 100644
-index 0000000..2fdaa0e
+index 0000000..5bf48ab
 --- /dev/null
 +++ b/app/src/main/java/com/atharok/btremote/ui/views/mouse/MouseTrap.kt
-@@ -0,0 +1,139 @@
+@@ -0,0 +1,181 @@
 +package com.atharok.btremote.ui.views.mouse
 +
 +import android.view.InputDevice
@@ -86,6 +169,7 @@ index 0000000..2fdaa0e
 +import androidx.compose.runtime.Composable
 +import androidx.compose.runtime.DisposableEffect
 +import androidx.compose.runtime.getValue
++import androidx.compose.runtime.remember
 +import androidx.compose.runtime.rememberUpdatedState
 +import androidx.compose.ui.platform.LocalView
 +import androidx.core.view.ViewCompat
@@ -94,51 +178,60 @@ index 0000000..2fdaa0e
 +private const val CTRL_DEBOUNCE_MILLIS = 400L
 +
 +/**
-+ * Mouse trap: pressing Ctrl (alone) on a keyboard attached to the phone captures the mouse attached
-+ * to the phone, and all its movement, buttons and wheel are sent to the connected Bluetooth host.
-+ * Pressing Ctrl again releases it. Android also releases it when the app loses focus.
++ * Detects a lone Ctrl press (no other key pressed while Ctrl was held, so shortcuts like Ctrl+C
++ * don't count). A bouncing Ctrl key sends a second press right after the first, so presses shortly
++ * after a toggle are ignored.
++ */
++private class CtrlToggleDetector {
++    private var isCtrlAlone = false
++    private var lastToggleTime = Long.MIN_VALUE / 2
++
++    /** Returns true when [event] completes a lone Ctrl press that should toggle the trap. */
++    fun onKeyEvent(event: KeyEvent): Boolean {
++        val isCtrl = event.keyCode == KeyEvent.KEYCODE_CTRL_LEFT ||
++                event.keyCode == KeyEvent.KEYCODE_CTRL_RIGHT
++        when {
++            !isCtrl -> if (event.action == KeyEvent.ACTION_DOWN) isCtrlAlone = false
++            event.action == KeyEvent.ACTION_DOWN -> if (event.repeatCount == 0) isCtrlAlone = true
++            event.action == KeyEvent.ACTION_UP -> {
++                val toggle = isCtrlAlone && event.eventTime - lastToggleTime >= CTRL_DEBOUNCE_MILLIS
++                isCtrlAlone = false
++                if (toggle) {
++                    lastToggleTime = event.eventTime
++                    return true
++                }
++            }
++        }
++        return false
++    }
++}
++
++/**
++ * Mouse trap: pressing Ctrl (alone) on a keyboard attached to the phone captures the mouse and the
++ * keyboard attached to the phone, and all their input is sent to the connected Bluetooth host.
++ * Pressing Ctrl again releases them. Android also releases them when the app loses focus.
 + */
 +@Composable
 +fun MouseTrapHandler(
 +    isTrapped: Boolean,
 +    onTrappedChange: (Boolean) -> Unit,
-+    sendMouseReport: (buttons: Int, x: Float, y: Float, wheel: Float) -> Boolean,
-+    onReleased: (receivedEvents: Int, sentReports: Int) -> Unit,
++    sendMouseReport: (buttons: Int, x: Float, y: Float, wheel: Float) -> Unit,
++    sendKeyboardReport: (ByteArray) -> Unit,
 +    view: View = LocalView.current
 +) {
 +    val currentIsTrapped by rememberUpdatedState(isTrapped)
 +    val currentOnTrappedChange by rememberUpdatedState(onTrappedChange)
 +    val currentSendMouseReport by rememberUpdatedState(sendMouseReport)
-+    val currentOnReleased by rememberUpdatedState(onReleased)
++    val currentSendKeyboardReport by rememberUpdatedState(sendKeyboardReport)
++    val ctrlToggleDetector = remember { CtrlToggleDetector() }
 +
-+    // Ctrl toggles the trap. It only counts if no other key was pressed while Ctrl was held, so
-+    // shortcuts like Ctrl+C don't toggle it. A bouncing Ctrl key sends a second press right after
-+    // the first, so presses shortly after a toggle are ignored.
++    // While not trapped: a lone Ctrl press traps the mouse and keyboard.
 +    DisposableEffect(view) {
-+        var isCtrlAlone = false
-+        var lastToggleTime = Long.MIN_VALUE / 2
 +        val keyListener = ViewCompat.OnUnhandledKeyEventListenerCompat { _, event ->
-+            val isCtrl = event.keyCode == KeyEvent.KEYCODE_CTRL_LEFT ||
-+                    event.keyCode == KeyEvent.KEYCODE_CTRL_RIGHT
-+            when {
-+                !isCtrl -> {
-+                    if (event.action == KeyEvent.ACTION_DOWN) isCtrlAlone = false
-+                    false
-+                }
-+                event.action == KeyEvent.ACTION_DOWN -> {
-+                    if (event.repeatCount == 0) isCtrlAlone = true
-+                    true
-+                }
-+                event.action == KeyEvent.ACTION_UP -> {
-+                    if (isCtrlAlone && event.eventTime - lastToggleTime >= CTRL_DEBOUNCE_MILLIS) {
-+                        lastToggleTime = event.eventTime
-+                        currentOnTrappedChange(!currentIsTrapped)
-+                    }
-+                    isCtrlAlone = false
-+                    true
-+                }
-+                else -> true
++            if (ctrlToggleDetector.onKeyEvent(event)) {
++                currentOnTrappedChange(!currentIsTrapped)
 +            }
++            event.keyCode == KeyEvent.KEYCODE_CTRL_LEFT || event.keyCode == KeyEvent.KEYCODE_CTRL_RIGHT
 +        }
 +        ViewCompat.addOnUnhandledKeyEventListener(view, keyListener)
 +        onDispose {
@@ -150,20 +243,17 @@ index 0000000..2fdaa0e
 +        if (!isTrapped) return@DisposableEffect onDispose {}
 +        val root = view.rootView as? ViewGroup ?: return@DisposableEffect onDispose {}
 +
-+        var buttons = 0
-+        var receivedEvents = 0
-+        var sentReports = 0
-+
-+        // Android delivers captured mouse events only along the focus chain, and Compose often has
-+        // nothing focused (e.g. in touch mode), so the events would go nowhere. Instead, a plain
-+        // invisible view is added to the window while the mouse is trapped; it takes the focus
-+        // and receives the events. (Ctrl still arrives: unhandled keys reach every listener.)
++        // Android delivers captured mouse events and key events along the focus chain, and Compose
++        // often has nothing focused (e.g. in touch mode). So while trapped, a plain invisible view
++        // is added to the window; it takes the focus and receives both.
 +        val trapView = View(view.context).apply {
 +            isFocusable = true
 +            isFocusableInTouchMode = true
 +        }
++
++        // ---- Mouse ----
++        var buttons = 0
 +        trapView.setOnCapturedPointerListener { _, event ->
-+            receivedEvents++
 +            if (!event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) return@setOnCapturedPointerListener false
 +
 +            // Android's button bits (primary 1, secondary 2, tertiary 4) match the HID report.
@@ -185,9 +275,41 @@ index 0000000..2fdaa0e
 +                dx += event.x
 +                dy += event.y
 +            }
-+            if (currentSendMouseReport(buttons, dx, dy, wheel)) sentReports++
++            currentSendMouseReport(buttons, dx, dy, wheel)
 +            true
 +        }
++
++        // ---- Keyboard ----
++        // The report holds the modifier bits and one key: the last pressed key still held.
++        var modifiers = 0
++        val pressedKeys = LinkedHashSet<Int>()
++        fun sendKeyboardState() {
++            currentSendKeyboardReport(byteArrayOf(modifiers.toByte(), (pressedKeys.lastOrNull() ?: 0).toByte()))
++        }
++        trapView.setOnKeyListener { _, _, event ->
++            val toggle = ctrlToggleDetector.onKeyEvent(event)
++
++            val modifierBit = HidKeyCodes.modifierBit(event.keyCode)
++            val usage = if (modifierBit == 0) HidKeyCodes.usage(event) else 0
++            // Keys the host can't receive (volume, media...) are left to the phone.
++            if (modifierBit == 0 && usage == 0) return@setOnKeyListener false
++
++            when (event.action) {
++                KeyEvent.ACTION_DOWN -> if (event.repeatCount == 0) { // the host repeats keys itself
++                    if (modifierBit != 0) modifiers = modifiers or modifierBit
++                    else { pressedKeys.remove(usage); pressedKeys.add(usage) }
++                    sendKeyboardState()
++                }
++                KeyEvent.ACTION_UP -> {
++                    if (modifierBit != 0) modifiers = modifiers and modifierBit.inv()
++                    else pressedKeys.remove(usage)
++                    sendKeyboardState()
++                }
++            }
++            if (toggle) currentOnTrappedChange(false)
++            true
++        }
++
 +        root.addView(trapView, ViewGroup.LayoutParams(1, 1))
 +        // The view can only take the focus once it has been laid out.
 +        trapView.doOnLayout {
@@ -206,29 +328,32 @@ index 0000000..2fdaa0e
 +        onDispose {
 +            view.viewTreeObserver.removeOnWindowFocusChangeListener(windowFocusListener)
 +            trapView.setOnCapturedPointerListener(null)
++            trapView.setOnKeyListener(null)
 +            trapView.releasePointerCapture()
 +            root.removeView(trapView)
-+            // Don't leave a button stuck down on the host.
++            // Don't leave a button or key stuck down on the host.
 +            if (buttons != 0) currentSendMouseReport(0, 0f, 0f, 0f)
-+            currentOnReleased(receivedEvents, sentReports)
++            if (modifiers != 0 || pressedKeys.isNotEmpty()) {
++                currentSendKeyboardReport(byteArrayOf(0, 0))
++            }
 +        }
 +    }
 +}
 diff --git a/app/src/main/res/values-de/strings.xml b/app/src/main/res/values-de/strings.xml
-index fc557cf..a95f78b 100644
+index fc557cf..8a8d4e5 100644
 --- a/app/src/main/res/values-de/strings.xml
 +++ b/app/src/main/res/values-de/strings.xml
 @@ -7,2 +7,4 @@
      <string name="mouse_click_left">Linksklick</string>
-+    <string name="mouse_trap_captured">Maus gefangen. Strg drücken zum Freigeben.</string>
-+    <string name="mouse_trap_released">Maus freigegeben (%1$d Mausereignisse empfangen, %2$d gesendet)</string>
++    <string name="mouse_trap_captured">Maus und Tastatur gefangen. Strg drücken zum Freigeben.</string>
++    <string name="mouse_trap_released">Maus und Tastatur freigegeben</string>
      <string name="mouse_click_right">Rechtsklick</string>
 diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
-index 2b2cb89..2837e72 100644
+index 2b2cb89..4abc298 100644
 --- a/app/src/main/res/values/strings.xml
 +++ b/app/src/main/res/values/strings.xml
 @@ -223,2 +223,4 @@
      <string name="mouse_click_left">Click left</string>
-+    <string name="mouse_trap_captured">Mouse captured. Press Ctrl to release it.</string>
-+    <string name="mouse_trap_released">Mouse released (%1$d mouse events received, %2$d sent)</string>
++    <string name="mouse_trap_captured">Mouse and keyboard captured. Press Ctrl to release them.</string>
++    <string name="mouse_trap_released">Mouse and keyboard released</string>
      <string name="mouse_click_right">Click right</string>
