@@ -57,6 +57,8 @@ jobs:
           echo ${{ secrets.LOCAL }} | base64 -d > local.properties
           ./gradlew assembleDefaultRelease bundleDefaultRelease --stacktrace
           rm upload.jks local.properties
+          cp ${{ env.main_project_module }}/build/outputs/apk/default/release/app-default-release.apk ../mouse-trap-v${{ env.version }}.apk
+          cp ${{ env.main_project_module }}/build/outputs/bundle/defaultRelease/app-default-release.aab ../mouse-trap-v${{ env.version }}.aab
 
       - name: Publish (GitHub)
         uses: softprops/action-gh-release@v2
@@ -65,5 +67,5 @@ jobs:
           name: v${{ env.version }}
           tag_name: v${{ env.version }}
           files: |
-            src/${{ env.main_project_module }}/build/outputs/apk/default/release/app-default-release.apk
-            src/${{ env.main_project_module }}/build/outputs/bundle/defaultRelease/app-default-release.aab
+            mouse-trap-v${{ env.version }}.apk
+            mouse-trap-v${{ env.version }}.aab
