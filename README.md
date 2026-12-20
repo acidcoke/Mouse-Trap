@@ -4,7 +4,7 @@
 [![build](https://img.shields.io/github/actions/workflow/status/acidcoke/Mouse-Trap/apk.yml?label=build)](https://github.com/acidcoke/Mouse-Trap/actions/workflows/apk.yml)
 [![release](https://img.shields.io/github/v/release/acidcoke/Mouse-Trap)](https://github.com/acidcoke/Mouse-Trap/releases)
 
-**Mouse Trap** turns any Android device into a Bluetooth (Classic) HID keyboard, mouse, and trackpad designed for all platforms that accept generic Bluetooth input.
+**Mouse Trap** turns any Android device into a Bluetooth Low Energy HID keyboard, mouse, and trackpad designed for all platforms that accept generic Bluetooth input.
 
 It is a fork of [jqssun's Bluetooth Remote](https://github.com/jqssun/android-bt-remote), which is built on top of the original [BT Remote designed for Android TV](https://gitlab.com/Atharok/BtRemote), and adds a lower-latency, faster touchpad mouse (pointer acceleration, sub-pixel tracking, and merged Bluetooth reports).
 
@@ -16,22 +16,21 @@ Unlike network remote-control tools, this does not require a companion applicati
 
 ## Compatibility
 
-- HID device (controller): Android 9.0+ with Bluetooth
+- HID device (controller): Android 9.0+ with Bluetooth Low Energy
 - HID host (target): 
-    - Android 4 and later
+    - Android 5 and later
     - Android TV, Google TV, and Fire OS
     - ChromeOS
     - iOS 13 (iPadOS 13) and later
-    - iOS 4 and later (keyboard only)
     - tvOS 9.2 and later
-    - Mac OS X 10.3 and later
-    - Linux kernel 2.6 and later
+    - OS X 10.10 and later
+    - Linux with BlueZ 5 and later
     - SteamOS
-    - Windows XP Service Pack 2 and later
+    - Windows 8 and later
 
 ## Implementation
 
-**Mouse Trap** registers with Android's `BluetoothHidDevice` profile and sends HID reports for keyboard, mouse, and remote control actions. This build uses the upstream project as a submodule in [`src`](src) with additional modifications in [`patches`](patches).
+**Mouse Trap** runs a HID over GATT (HOGP) server and sends HID reports for keyboard, mouse, and remote control actions. The host pairs with the phone from its own Bluetooth settings and reconnects by itself. This build uses the upstream project as a submodule in [`src`](src) with additional modifications in [`patches`](patches).
 
 ```shell
 git submodule update --init --recursive

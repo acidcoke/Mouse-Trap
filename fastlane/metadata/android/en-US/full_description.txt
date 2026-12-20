@@ -1,12 +1,11 @@
-Mouse Trap turns any Android device into a Bluetooth (Classic) HID keyboard, mouse, and trackpad for all platforms that accept generic Bluetooth input. 
+Mouse Trap turns any Android device into a Bluetooth Low Energy HID keyboard, mouse, and trackpad for all platforms that accept generic Bluetooth input. 
 The following platforms are supported:
-- Android 4 and later
+- Android 5 and later
 - Android TV, Google TV, and Fire OS
 - ChromeOS
 - iOS 13 (iPadOS 13) and later
-- iOS 4 and later (keyboard only)
 - tvOS 9.2 and later
-- Mac OS X 10.3 and later
-- Linux kernel 2.6 and later
+- OS X 10.10 and later
+- Linux with BlueZ 5 and later
 - SteamOS
-- Windows XP Service Pack 2 and later
+- Windows 8 and later
