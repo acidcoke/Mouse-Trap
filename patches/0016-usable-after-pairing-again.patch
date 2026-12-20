@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: holi <oliver@hinzmann.xyz>
+Date: Sun, 20 Dec 2026 17:13:39 +0100
+Subject: [PATCH] usable after pairing again
+
+
+diff --git a/app/src/main/java/com/atharok/btremote/data/bluetooth/BluetoothLeHidCore.kt b/app/src/main/java/com/atharok/btremote/data/bluetooth/BluetoothLeHidCore.kt
+index 26851ce..7208792 100644
+--- a/app/src/main/java/com/atharok/btremote/data/bluetooth/BluetoothLeHidCore.kt
++++ b/app/src/main/java/com/atharok/btremote/data/bluetooth/BluetoothLeHidCore.kt
+@@ -29,6 +29,7 @@ import android.os.ParcelUuid
+ import android.os.SystemClock
+ import android.util.Log
+ import androidx.annotation.Keep
++import androidx.core.content.IntentCompat
+ import com.atharok.btremote.common.utils.KEYBOARD_REPORT_ID
+ import com.atharok.btremote.common.utils.MOUSE_REPORT_ID
+ import com.atharok.btremote.common.utils.REMOTE_REPORT_ID
+@@ -114,7 +115,9 @@ class BluetoothLeHidCore(
+                 return
+             }
+             gattServer = server
+-            context.registerReceiver(bluetoothStateReceiver, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED))
++            val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
++            filter.addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
++            context.registerReceiver(bluetoothStateReceiver, filter)
+             servicesToAdd.clear()
+             servicesToAdd.addAll(listOf(createHidService(), createDeviceInformationService(), createBatteryService()))
+             addNextService()
+@@ -146,6 +149,13 @@ class BluetoothLeHidCore(
+     // The services don't survive turning Bluetooth off, so they have to be registered again.
+     private val bluetoothStateReceiver = object : BroadcastReceiver() {
+         override fun onReceive(context: Context, intent: Intent) {
++            if (intent.action == BluetoothDevice.ACTION_BOND_STATE_CHANGED) {
++                val device = IntentCompat.getParcelableExtra(
++                    intent, BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java
++                ) ?: return
++                onBondChanged(device, intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR))
++                return
++            }
+             val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+             if (state != BluetoothAdapter.STATE_TURNING_OFF && state != BluetoothAdapter.STATE_OFF) return
+             synchronized(lock) {
+@@ -314,6 +324,26 @@ class BluetoothLeHidCore(
+     private fun subscriptions(device: BluetoothDevice): Set<String> =
+         preferences.getStringSet(device.address, null) ?: emptySet()
+ 
++    private fun forgetSubscriptions(device: BluetoothDevice) {
++        preferences.edit().remove(device.address).apply()
++    }
++
++    /**
++     * Subscriptions belong to a pairing. If old ones are left when a host is paired again, it finds
++     * itself subscribed already and doesn't subscribe again, so it has to be picked up here.
++     */
++    private fun onBondChanged(device: BluetoothDevice, bondState: Int) {
++        synchronized(lock) {
++            if (bondState == BluetoothDevice.BOND_NONE) {
++                forgetSubscriptions(device)
++            } else if (bondState == BluetoothDevice.BOND_BONDED && areServicesAdded && shouldAdvertise) {
++                val isConnected = device in bluetoothManager.getConnectedDevices(BluetoothProfile.GATT_SERVER)
++                Log.i(TAG, "Paired, connected $isConnected, subscribed ${subscriptions(device).isNotEmpty()}")
++                if (isConnected && isKnownHost(device)) onHostReady(device)
++            }
++        }
++    }
++
+     private fun isKnownHost(device: BluetoothDevice) =
+         device.bondState == BluetoothDevice.BOND_BONDED && subscriptions(device).isNotEmpty()
+ 
+@@ -400,6 +430,8 @@ class BluetoothLeHidCore(
+             synchronized(lock) {
+                 if (!areServicesAdded) return
+                 if (newState == BluetoothProfile.STATE_CONNECTED) {
++                    // Not paired (any more), so what it once subscribed to doesn't count.
++                    if (device.bondState == BluetoothDevice.BOND_NONE) forgetSubscriptions(device)
+                     if (shouldAdvertise && isKnownHost(device)) onHostReady(device)
+                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                     findHost(device)?.let { onHostGone(it) }
