@@ -29,6 +29,15 @@ Unlike network remote-control tools, this does not require a companion applicati
     - SteamOS
     - Windows XP Service Pack 2 and later
 
+## Trapping a mouse and keyboard
+
+The mouse trap runs as an Android accessibility service, so it works on top of every app. Turn on **Mouse Trap** in the phone's accessibility settings. If Android refuses this for an APK you installed yourself, open the app's info page first and choose *Allow restricted settings* in its menu (Android 13 and later).
+
+- **Trapped** (press the trap key, Ctrl by default): the mouse and keyboard attached to the phone control the connected device. This ends when the device disconnects or the phone locks.
+- **Not trapped**: the mouse moves the app's own pointer on the phone. Left click taps, right click presses and holds, the wheel swipes, and the middle button goes to the home screen. The on-screen keyboard may not work in this mode; the pointer can be turned off in the app.
+
+The service sees the key presses of attached keyboards while it is on. It doesn't store them or read the content of the screen, and sends them only to the connected device while trapped.
+
 ## Implementation
 
 **Mouse Trap** registers with Android's `BluetoothHidDevice` profile and sends HID reports for keyboard, mouse, and remote control actions. This build uses the upstream project as a submodule in [`src`](src) with additional modifications in [`patches`](patches).

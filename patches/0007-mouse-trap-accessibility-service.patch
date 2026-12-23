@@ -1,0 +1,1387 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 18:51:49 +0000
+Subject: [PATCH] mouse trap accessibility service
+
+
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 498c507..248a28a 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -59,2 +59,15 @@
+ 
++        <service
++            android:name=".presentation.services.mouseTrap.MouseTrapService"
++            android:exported="true"
++            android:label="@string/mouse_trap"
++            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
++            <intent-filter>
++                <action android:name="android.accessibilityservice.AccessibilityService" />
++            </intent-filter>
++            <meta-data
++                android:name="android.accessibilityservice"
++                android:resource="@xml/mouse_trap_accessibility_service" />
++        </service>
++
+         <receiver
+diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/HostInput.kt b/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/HostInput.kt
+new file mode 100644
+index 0000000..f2f68ff
+--- /dev/null
++++ b/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/HostInput.kt
+@@ -0,0 +1,72 @@
++package com.atharok.btremote.presentation.services.mouseTrap
++
++import com.atharok.btremote.common.utils.KEYBOARD_REPORT_ID
++import com.atharok.btremote.common.utils.MOUSE_REPORT_ID
++import com.atharok.btremote.ui.views.mouse.HidKeyCodes
++
++/** Turns trapped mouse and keyboard input into HID reports for the connected Bluetooth host. */
++internal class HostInput(private val sendReport: (id: Int, bytes: ByteArray) -> Unit) {
++
++    // ---- Mouse ----
++
++    // What doesn't fit in a report (up to one more report's worth) is carried into the next one, so
++    // fast movements and fine wheel steps aren't lost.
++    private var remainderX = 0f
++    private var remainderY = 0f
++    private var remainderWheel = 0f
++    private var buttons = 0
++
++    fun mouse(buttons: Int, x: Float, y: Float, wheel: Float) {
++        val totalX = x + remainderX
++        val totalY = y + remainderY
++        val totalWheel = wheel + remainderWheel
++        val xInt = totalX.toInt().coerceIn(-127, 127)
++        val yInt = totalY.toInt().coerceIn(-127, 127)
++        val wheelInt = totalWheel.toInt().coerceIn(-127, 127)
++        remainderX = (totalX - xInt).coerceIn(-127f, 127f)
++        remainderY = (totalY - yInt).coerceIn(-127f, 127f)
++        remainderWheel = (totalWheel - wheelInt).coerceIn(-127f, 127f)
++        if (buttons == this.buttons && xInt == 0 && yInt == 0 && wheelInt == 0) return
++        this.buttons = buttons
++        sendReport(MOUSE_REPORT_ID, byteArrayOf(buttons.toByte(), xInt.toByte(), yInt.toByte(), wheelInt.toByte()))
++    }
++
++    fun releaseButtons() {
++        remainderX = 0f
++        remainderY = 0f
++        remainderWheel = 0f
++        mouse(0, 0f, 0f, 0f)
++    }
++
++    // ---- Keyboard ----
++
++    // The report holds the modifier bits and one key: the last pressed key still held.
++    private var modifiers = 0
++    private val pressedKeys = LinkedHashSet<Int>()
++
++    fun key(keyId: Int, isDown: Boolean) {
++        val modifierBit = HidKeyCodes.modifierBit(keyId)
++        val usage = if (modifierBit == 0) HidKeyCodes.usage(keyId) else 0
++        when {
++            modifierBit != 0 -> modifiers = if (isDown) modifiers or modifierBit else modifiers and modifierBit.inv()
++            usage == 0 -> return
++            isDown -> { pressedKeys.remove(usage); pressedKeys.add(usage) }
++            else -> pressedKeys.remove(usage)
++        }
++        sendKeyboardState()
++    }
++
++    /** Doesn't leave a button or key stuck down on the host. */
++    fun releaseAll() {
++        releaseButtons()
++        if (modifiers != 0 || pressedKeys.isNotEmpty()) {
++            modifiers = 0
++            pressedKeys.clear()
++            sendKeyboardState()
++        }
++    }
++
++    private fun sendKeyboardState() {
++        sendReport(KEYBOARD_REPORT_ID, byteArrayOf(modifiers.toByte(), (pressedKeys.lastOrNull() ?: 0).toByte()))
++    }
++}
+diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/MouseOverlays.kt b/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/MouseOverlays.kt
+new file mode 100644
+index 0000000..7d765a8
+--- /dev/null
++++ b/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/MouseOverlays.kt
+@@ -0,0 +1,169 @@
++package com.atharok.btremote.presentation.services.mouseTrap
++
++import android.annotation.SuppressLint
++import android.content.Context
++import android.graphics.Canvas
++import android.graphics.Color
++import android.graphics.Paint
++import android.graphics.Path
++import android.graphics.PixelFormat
++import android.graphics.Point
++import android.os.Build
++import android.view.Gravity
++import android.view.KeyEvent
++import android.view.MotionEvent
++import android.view.View
++import android.view.WindowManager
++import android.window.OnBackInvokedCallback
++import android.window.OnBackInvokedDispatcher
++
++private fun overlayParams(width: Int, height: Int, flags: Int) = WindowManager.LayoutParams(
++    width,
++    height,
++    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
++    flags or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
++    PixelFormat.TRANSLUCENT
++).apply {
++    gravity = Gravity.TOP or Gravity.LEFT
++    // Position 0,0 is the corner of the screen, also with a camera cutout or system bars there.
++    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
++        layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
++        fitInsetsTypes = 0
++    } else {
++        layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
++    }
++}
++
++/**
++ * Invisible 1x1 window that holds the input focus, because Android only lets the focused window
++ * capture the mouse. Being focused it also gets the back button and gesture, reported to [onBack].
++ */
++@SuppressLint("ViewConstructor")
++internal class CaptureOverlay(
++    context: Context,
++    private val windowManager: WindowManager,
++    private val onMouse: (MotionEvent) -> Boolean,
++    private val onCaptureChange: (Boolean) -> Unit,
++    private val onBack: () -> Unit
++) : View(context) {
++
++    init {
++        isFocusable = true
++        isFocusableInTouchMode = true
++    }
++
++    private var backCallback: OnBackInvokedCallback? = null
++
++    fun show() {
++        // ALT_FOCUSABLE_IM: the window has no use for the on-screen keyboard.
++        val flags = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
++                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
++                WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
++        windowManager.addView(this, overlayParams(1, 1, flags))
++    }
++
++    /** Removes the window right away, so the focus returns to the app below. */
++    fun remove() {
++        releasePointerCapture()
++        windowManager.removeViewImmediate(this)
++    }
++
++    override fun onAttachedToWindow() {
++        super.onAttachedToWindow()
++        requestFocus()
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
++            val callback = OnBackInvokedCallback { onBack() }
++            findOnBackInvokedDispatcher()?.registerOnBackInvokedCallback(
++                OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback
++            )
++            backCallback = callback
++        }
++    }
++
++    override fun onDetachedFromWindow() {
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
++            backCallback?.let { findOnBackInvokedDispatcher()?.unregisterOnBackInvokedCallback(it) }
++            backCallback = null
++        }
++        super.onDetachedFromWindow()
++    }
++
++    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
++        super.onWindowFocusChanged(hasWindowFocus)
++        if (hasWindowFocus) requestPointerCapture()
++    }
++
++    override fun onPointerCaptureChange(hasCapture: Boolean) {
++        super.onPointerCaptureChange(hasCapture)
++        onCaptureChange(hasCapture)
++    }
++
++    override fun onCapturedPointerEvent(event: MotionEvent): Boolean = onMouse(event)
++
++    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
++        if (event.keyCode != KeyEvent.KEYCODE_BACK) return super.dispatchKeyEvent(event)
++        if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) onBack()
++        return true
++    }
++}
++
++/** The mouse pointer drawn on the phone. Touches go through it. */
++@SuppressLint("ViewConstructor")
++internal class PointerOverlay(context: Context, private val windowManager: WindowManager) : View(context) {
++
++    private val scale = resources.displayMetrics.density
++    private val arrow = Path().apply {
++        moveTo(1f, 1f)
++        lineTo(1f, 17f)
++        lineTo(5f, 13.5f)
++        lineTo(7.7f, 19.5f)
++        lineTo(10.3f, 18.3f)
++        lineTo(7.7f, 12.5f)
++        lineTo(13f, 12.3f)
++        close()
++    }
++    private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK }
++    private val outline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
++        color = Color.WHITE
++        style = Paint.Style.STROKE
++        strokeWidth = 1.5f
++        strokeJoin = Paint.Join.ROUND
++    }
++
++    private val params = overlayParams(
++        (15 * scale).toInt(),
++        (21 * scale).toInt(),
++        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
++    )
++    private var isShown = false
++    private var isMoveScheduled = false
++
++    fun showAt(position: Point) {
++        // The tip of the arrow is 1 unit inside the window.
++        params.x = position.x - scale.toInt()
++        params.y = position.y - scale.toInt()
++        if (!isShown) {
++            isShown = true
++            windowManager.addView(this, params)
++        } else if (!isMoveScheduled) { // a mouse reports far more often than the screen refreshes
++            isMoveScheduled = true
++            postOnAnimation {
++                isMoveScheduled = false
++                if (isShown) windowManager.updateViewLayout(this, params)
++            }
++        }
++    }
++
++    fun hide() {
++        if (!isShown) return
++        isShown = false
++        isMoveScheduled = false
++        windowManager.removeViewImmediate(this)
++    }
++
++    override fun onDraw(canvas: Canvas) {
++        canvas.scale(scale, scale)
++        canvas.drawPath(arrow, fill)
++        canvas.drawPath(arrow, outline)
++    }
++}
+diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/MouseTrapController.kt b/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/MouseTrapController.kt
+new file mode 100644
+index 0000000..2fcf8b1
+--- /dev/null
++++ b/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/MouseTrapController.kt
+@@ -0,0 +1,36 @@
++package com.atharok.btremote.presentation.services.mouseTrap
++
++import kotlinx.coroutines.flow.MutableStateFlow
++import kotlinx.coroutines.flow.StateFlow
++
++/** Connects the app's screens with the running [MouseTrapService] (both live in the same process). */
++object MouseTrapController {
++
++    private var service: MouseTrapService? = null
++
++    private val _isServiceRunning = MutableStateFlow(false)
++    /** Whether the user has turned the accessibility service on. */
++    val isServiceRunning: StateFlow<Boolean> = _isServiceRunning
++
++    /** While true the service leaves mouse and keys alone, e.g. while a screen records a key. */
++    var isSuspended: Boolean = false
++        set(value) {
++            field = value
++            service?.refresh()
++        }
++
++    fun trap() {
++        service?.setTrapped(true)
++    }
++
++    internal fun attach(service: MouseTrapService) {
++        this.service = service
++        _isServiceRunning.value = true
++    }
++
++    internal fun detach(service: MouseTrapService) {
++        if (this.service !== service) return
++        this.service = null
++        _isServiceRunning.value = false
++    }
++}
+diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/MouseTrapService.kt b/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/MouseTrapService.kt
+new file mode 100644
+index 0000000..694431a
+--- /dev/null
++++ b/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/MouseTrapService.kt
+@@ -0,0 +1,394 @@
++package com.atharok.btremote.presentation.services.mouseTrap
++
++import android.accessibilityservice.AccessibilityService
++import android.app.KeyguardManager
++import android.bluetooth.BluetoothProfile
++import android.content.BroadcastReceiver
++import android.content.Context
++import android.content.Intent
++import android.content.IntentFilter
++import android.graphics.Point
++import android.hardware.display.DisplayManager
++import android.hardware.input.InputManager
++import android.os.Build
++import android.os.Handler
++import android.os.Looper
++import android.os.SystemClock
++import android.view.Display
++import android.view.InputDevice
++import android.view.KeyEvent
++import android.view.MotionEvent
++import android.view.WindowManager
++import android.view.accessibility.AccessibilityEvent
++import android.widget.Toast
++import com.atharok.btremote.R
++import com.atharok.btremote.domain.usecases.BluetoothHidServiceUseCase
++import com.atharok.btremote.domain.usecases.RemoteUseCase
++import com.atharok.btremote.ui.views.mouse.HidKeyCodes
++import com.atharok.btremote.ui.views.mouse.MouseTrapSettings
++import com.atharok.btremote.ui.views.mouse.MouseTrapSettingsStore
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.SupervisorJob
++import kotlinx.coroutines.cancel
++import kotlinx.coroutines.launch
++import org.koin.android.ext.android.inject
++
++/** How long the app below keeps the focus after the last key typed on the phone. */
++private const val TYPING_MILLIS = 2_000L
++
++/** Time Android gets to hand the focus over before a key or "back" is delivered. */
++private const val FOCUS_CHANGE_MILLIS = 50L
++private const val BACK_MILLIS = 400L
++
++private const val POINTER_HIDE_MILLIS = 5_000L
++private const val SCROLL_STEP_DP = 90
++
++/**
++ * The mouse trap as an accessibility service, so it works on top of every app.
++ *
++ * The mouse attached to the phone is captured all the time. While trapped, its input and that of
++ * the keyboard go to the connected Bluetooth host. Otherwise the service draws its own pointer on
++ * the phone and turns the mouse buttons into touches. The trap key switches between the two.
++ */
++class MouseTrapService : AccessibilityService() {
++
++    private val hidUseCase: BluetoothHidServiceUseCase by inject()
++    private val remoteUseCase: RemoteUseCase by inject()
++
++    private val handler = Handler(Looper.getMainLooper())
++    private val trapKeyDetector = TrapKeyDetector()
++    private val hostInput = HostInput { id, bytes -> remoteUseCase.sendReport(id, bytes) }
++    private val touchGestures = TouchGestures(this)
++
++    private lateinit var windowManager: WindowManager
++    private lateinit var inputManager: InputManager
++    private lateinit var display: Display
++    private lateinit var settingsStore: MouseTrapSettingsStore
++    private lateinit var pointer: PointerOverlay
++    private var scope: CoroutineScope? = null
++
++    private val settings: MouseTrapSettings get() = settingsStore.settings.value
++
++    private var isTrapped = false
++    private var isHostConnected = false
++    private var hasMouse = false
++    private var isLocked = false
++    /** The capture is paused so that the app below gets the focus (typing, back). */
++    private var isPaused = false
++    private var captureOverlay: CaptureOverlay? = null
++
++    // ---- Lifecycle ----
++
++    override fun onServiceConnected() {
++        super.onServiceConnected()
++        stop() // Android may connect the same instance again
++        windowManager = getSystemService(WindowManager::class.java)
++        inputManager = getSystemService(InputManager::class.java)
++        display = getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY)
++        settingsStore = MouseTrapSettingsStore.get(this)
++        pointer = PointerOverlay(this, windowManager)
++        screenSize().let { pointerX = it.x / 2f; pointerY = it.y / 2f }
++
++        isLocked = getSystemService(KeyguardManager::class.java).isKeyguardLocked
++        hasMouse = findMouse()
++        inputManager.registerInputDeviceListener(inputDeviceListener, handler)
++        val screenActions = IntentFilter().apply {
++            addAction(Intent.ACTION_SCREEN_OFF)
++            addAction(Intent.ACTION_SCREEN_ON)
++            addAction(Intent.ACTION_USER_PRESENT)
++        }
++        registerReceiver(screenReceiver, screenActions)
++
++        scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate).also { scope ->
++            scope.launch { settingsStore.settings.collect { refresh() } }
++            scope.launch {
++                hidUseCase.getDeviceHidConnectionState().collect {
++                    isHostConnected = it.state == BluetoothProfile.STATE_CONNECTED
++                    if (!isHostConnected) setTrapped(false)
++                }
++            }
++        }
++        MouseTrapController.attach(this)
++        refresh()
++    }
++
++    override fun onUnbind(intent: Intent?): Boolean {
++        stop()
++        return super.onUnbind(intent)
++    }
++
++    override fun onDestroy() {
++        stop()
++        super.onDestroy()
++    }
++
++    private fun stop() {
++        val scope = scope ?: return
++        this.scope = null
++        scope.cancel()
++        MouseTrapController.detach(this)
++        inputManager.unregisterInputDeviceListener(inputDeviceListener)
++        unregisterReceiver(screenReceiver)
++        handler.removeCallbacksAndMessages(null)
++        isTrapped = false
++        isPaused = false
++        hostInput.releaseAll()
++        removeCapture()
++    }
++
++    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
++
++    override fun onInterrupt() {}
++
++    // ---- State ----
++
++    fun setTrapped(trapped: Boolean) {
++        if (scope == null || trapped == isTrapped || (trapped && !isHostConnected)) return
++        isTrapped = trapped
++        releaseButtons()
++        if (!trapped) hostInput.releaseAll()
++        resume()
++        if (trapped) hidePointer()
++        Toast.makeText(
++            this,
++            getString(
++                if (trapped) R.string.mouse_trap_captured else R.string.mouse_trap_released,
++                HidKeyCodes.name(settings.trapKeyId, joinModifierSides = true)
++            ),
++            Toast.LENGTH_SHORT
++        ).show()
++    }
++
++    /** Adds or removes the capturing window to match the current state. */
++    fun refresh() {
++        if (scope == null) return
++        val shouldCapture = hasMouse && !isLocked && !isPaused && !MouseTrapController.isSuspended &&
++                (isTrapped || settings.phonePointer)
++        if (!shouldCapture) {
++            removeCapture()
++        } else if (captureOverlay == null) {
++            captureOverlay = CaptureOverlay(this, windowManager, ::onMouse, ::onCaptureChange, ::onBack)
++                .also { it.show() }
++        }
++    }
++
++    private fun removeCapture() {
++        val overlay = captureOverlay ?: return
++        captureOverlay = null
++        overlay.remove()
++        onCaptureLost()
++    }
++
++    private fun onCaptureChange(hasCapture: Boolean) {
++        if (captureOverlay == null) return
++        if (!hasCapture) onCaptureLost() else if (!isTrapped) showPointer()
++    }
++
++    private fun onCaptureLost() {
++        releaseButtons()
++        hidePointer()
++    }
++
++    private fun pause(millis: Long) {
++        handler.removeCallbacks(resumeRunnable)
++        handler.postDelayed(resumeRunnable, millis)
++        if (isPaused) return
++        isPaused = true
++        refresh()
++    }
++
++    private fun resume() {
++        handler.removeCallbacks(resumeRunnable)
++        isPaused = false
++        refresh()
++    }
++
++    private val resumeRunnable = Runnable { resume() }
++
++    // ---- Devices and screen ----
++
++    private fun findMouse(): Boolean = InputDevice.getDeviceIds().any { id ->
++        val device = InputDevice.getDevice(id) ?: return@any false
++        device.supportsSource(InputDevice.SOURCE_MOUSE) && !device.isVirtual &&
++                (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || device.isExternal)
++    }
++
++    private val inputDeviceListener = object : InputManager.InputDeviceListener {
++        override fun onInputDeviceAdded(deviceId: Int) = update()
++        override fun onInputDeviceRemoved(deviceId: Int) = update()
++        override fun onInputDeviceChanged(deviceId: Int) = update()
++
++        private fun update() {
++            hasMouse = findMouse()
++            refresh()
++        }
++    }
++
++    // On the lock screen the mouse and keyboard belong to the phone: a password typed there must
++    // never reach the host.
++    private val screenReceiver = object : BroadcastReceiver() {
++        override fun onReceive(context: Context, intent: Intent) {
++            isLocked = when (intent.action) {
++                Intent.ACTION_SCREEN_OFF -> true
++                Intent.ACTION_USER_PRESENT -> false
++                else -> getSystemService(KeyguardManager::class.java).isKeyguardLocked
++            }
++            if (isLocked) setTrapped(false)
++            refresh()
++        }
++    }
++
++    private fun screenSize() = Point().also {
++        @Suppress("DEPRECATION")
++        display.getRealSize(it)
++    }
++
++    // ---- Keyboard ----
++
++    /** Keys whose press went to the host; their release must not reach the phone either. */
++    private val consumedKeys = HashSet<Int>()
++
++    override fun onKeyEvent(event: KeyEvent): Boolean {
++        if (scope == null || MouseTrapController.isSuspended) return false
++        val keyId = HidKeyCodes.keyId(event)
++        val isTrapKey = HidKeyCodes.isSameKey(keyId, settings.trapKeyId)
++        val toggle = trapKeyDetector.onKeyEvent(event, isTrapKey)
++        val consumed = if (isTrapped) {
++            sendKeyToHost(event, keyId, isTrapKey)
++        } else {
++            if (event.action == KeyEvent.ACTION_DOWN) false else consumedKeys.remove(keyId)
++        }
++        // While not trapped the keys are for the app below, which needs the focus to get them.
++        if (!isTrapped && !consumed && !toggle && HidKeyCodes.isSendable(keyId)) letAppBelowReceiveKeys()
++        if (toggle && !isLocked) setTrapped(!isTrapped)
++        return consumed
++    }
++
++    private fun sendKeyToHost(event: KeyEvent, physicalKeyId: Int, isTrapKey: Boolean): Boolean {
++        // Released on the phone if it was pressed there.
++        if (event.action == KeyEvent.ACTION_UP && !consumedKeys.remove(physicalKeyId)) return false
++        // Keys the host can't receive (volume, media...) are left to the phone.
++        if (!isTrapKey && !HidKeyCodes.isSendable(physicalKeyId) && physicalKeyId !in settings.keyRemaps) return false
++        if (event.action == KeyEvent.ACTION_DOWN) consumedKeys.add(physicalKeyId)
++        if (event.repeatCount > 0) return true // the host repeats keys itself
++
++        // A trap key that is a modifier (e.g. Ctrl) is also sent, so shortcuts like Ctrl+C still
++        // reach the host. Any other trap key stays with the trap.
++        if (!isTrapKey || HidKeyCodes.modifierBit(physicalKeyId) != 0) {
++            val keyId = settings.keyRemaps[physicalKeyId] ?: physicalKeyId // 0 = disabled
++            hostInput.key(keyId, isDown = event.action == KeyEvent.ACTION_DOWN)
++        }
++        return true
++    }
++
++    private fun letAppBelowReceiveKeys() {
++        val wasCapturing = captureOverlay != null
++        pause(TYPING_MILLIS)
++        // Android delivers the key when this returns; without the wait the first one could be lost.
++        if (wasCapturing) SystemClock.sleep(FOCUS_CHANGE_MILLIS)
++    }
++
++    /** "Back" went to the capturing window: step aside and repeat it for the app below. */
++    private fun onBack() {
++        if (isPaused) return
++        pause(BACK_MILLIS)
++        handler.postDelayed({ performGlobalAction(GLOBAL_ACTION_BACK) }, FOCUS_CHANGE_MILLIS)
++    }
++
++    // ---- Mouse ----
++
++    private var buttonState = 0
++
++    private fun onMouse(event: MotionEvent): Boolean {
++        if (!event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) return false
++        val previousButtons = buttonState
++        buttonState = event.buttonState
++        if (buttonState != previousButtons) trapKeyDetector.onMouseButton()
++
++        var dx = 0f
++        var dy = 0f
++        var wheel = 0f
++        when (event.actionMasked) {
++            MotionEvent.ACTION_SCROLL -> wheel = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
++            // These repeat the movement of the event they come with.
++            MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {}
++            else -> {
++                // In capture mode X/Y are relative; one event can hold several batched samples.
++                for (i in 0 until event.historySize) {
++                    dx += event.getHistoricalX(i)
++                    dy += event.getHistoricalY(i)
++                }
++                dx += event.x
++                dy += event.y
++            }
++        }
++        if (isTrapped) moveHostMouse(dx, dy, wheel) else movePhonePointer(previousButtons, dx, dy, wheel)
++        return true
++    }
++
++    private fun moveHostMouse(dx: Float, dy: Float, wheel: Float) {
++        val settings = settings
++        var buttons = 0
++        if (buttonState and MotionEvent.BUTTON_PRIMARY != 0) buttons = buttons or settings.buttonMap[0]
++        if (buttonState and MotionEvent.BUTTON_SECONDARY != 0) buttons = buttons or settings.buttonMap[1]
++        if (buttonState and MotionEvent.BUTTON_TERTIARY != 0) buttons = buttons or settings.buttonMap[2]
++        hostInput.mouse(
++            buttons,
++            dx * settings.mouseSpeed,
++            dy * settings.mouseSpeed,
++            if (settings.invertWheel) -wheel else wheel
++        )
++    }
++
++    // ---- The phone's own pointer ----
++
++    private var pointerX = 0f
++    private var pointerY = 0f
++
++    private fun pointerPosition() = Point(pointerX.toInt(), pointerY.toInt())
++
++    private fun movePhonePointer(previousButtons: Int, dx: Float, dy: Float, wheel: Float) {
++        val screen = screenSize()
++        val speed = settings.phonePointerSpeed
++        pointerX = (pointerX + dx * speed).coerceIn(0f, screen.x - 1f)
++        pointerY = (pointerY + dy * speed).coerceIn(0f, screen.y - 1f)
++        val position = pointerPosition()
++        showPointer()
++
++        fun isDown(button: Int) = buttonState and button != 0
++        fun wasPressed(button: Int) = isDown(button) && previousButtons and button == 0
++
++        if (wasPressed(MotionEvent.BUTTON_PRIMARY)) {
++            touchGestures.down(position)
++        } else if (previousButtons and MotionEvent.BUTTON_PRIMARY != 0) {
++            if (isDown(MotionEvent.BUTTON_PRIMARY)) touchGestures.move(position) else touchGestures.up(position)
++        }
++        if (wasPressed(MotionEvent.BUTTON_SECONDARY)) touchGestures.longPress(position)
++        if (wasPressed(MotionEvent.BUTTON_TERTIARY)) performGlobalAction(GLOBAL_ACTION_HOME)
++        if (wheel != 0f) {
++            val distance = wheel * SCROLL_STEP_DP * resources.displayMetrics.density
++            touchGestures.scroll(position, distance.toInt(), screen.y)
++        }
++    }
++
++    /** Lifts everything the mouse holds down, on the side it currently controls. */
++    private fun releaseButtons() {
++        if (buttonState and MotionEvent.BUTTON_PRIMARY != 0) touchGestures.up(pointerPosition())
++        buttonState = 0
++        hostInput.releaseButtons()
++    }
++
++    private fun showPointer() {
++        pointer.showAt(pointerPosition())
++        handler.removeCallbacks(hidePointerRunnable)
++        handler.postDelayed(hidePointerRunnable, POINTER_HIDE_MILLIS)
++    }
++
++    private fun hidePointer() {
++        handler.removeCallbacks(hidePointerRunnable)
++        pointer.hide()
++    }
++
++    private val hidePointerRunnable = Runnable { pointer.hide() }
++}
+diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/TouchGestures.kt b/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/TouchGestures.kt
+new file mode 100644
+index 0000000..9c6ef53
+--- /dev/null
++++ b/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/TouchGestures.kt
+@@ -0,0 +1,123 @@
++package com.atharok.btremote.presentation.services.mouseTrap
++
++import android.accessibilityservice.AccessibilityService
++import android.accessibilityservice.GestureDescription
++import android.accessibilityservice.GestureDescription.StrokeDescription
++import android.graphics.Path
++import android.graphics.Point
++import android.view.ViewConfiguration
++
++private const val PRESS_MILLIS = 1L
++private const val MOVE_MILLIS = 10L
++private const val SCROLL_MILLIS = 120L
++
++/**
++ * Turns mouse actions of the phone's own pointer into touches. Android runs one gesture at a time
++ * and cancels a running one when the next arrives, so the actions wait in a queue. A held button is
++ * one stroke that keeps being continued, so dragging follows the mouse live.
++ *
++ * Positions are whole pixels: Android only continues a stroke that starts exactly where the
++ * previous one ended.
++ */
++internal class TouchGestures(private val service: AccessibilityService) {
++
++    private sealed interface Action {
++        data class Down(val at: Point) : Action
++        data class Move(val to: Point) : Action
++        data class Up(val at: Point) : Action
++        data class LongPress(val at: Point) : Action
++        data class Scroll(val from: Point, val distance: Int, val height: Int) : Action
++    }
++
++    private val queue = ArrayDeque<Action>()
++    private var isRunning = false
++
++    /** The finger currently held down, and where it is. */
++    private var stroke: StrokeDescription? = null
++    private var strokeEnd = Point()
++
++    fun down(at: Point) = add(Action.Down(at))
++
++    fun move(to: Point) {
++        if (queue.lastOrNull() is Action.Move) queue.removeLast()
++        add(Action.Move(to))
++    }
++
++    fun up(at: Point) = add(Action.Up(at))
++
++    fun longPress(at: Point) = add(Action.LongPress(at))
++
++    /** Swipes [distance] pixels down (negative: up) on a screen [height] pixels high. */
++    fun scroll(from: Point, distance: Int, height: Int) {
++        val last = queue.lastOrNull()
++        val pending = if (last is Action.Scroll) { queue.removeLast(); last.distance } else 0
++        add(Action.Scroll(from, distance + pending, height))
++    }
++
++    private fun add(action: Action) {
++        queue.addLast(action)
++        runNext()
++    }
++
++    private fun runNext() {
++        while (!isRunning) {
++            val action = queue.removeFirstOrNull() ?: return
++            val next = strokeFor(action) ?: continue
++            isRunning = true
++            stroke = next.takeIf { it.willContinue() }
++            val gesture = GestureDescription.Builder().addStroke(next).build()
++            if (!service.dispatchGesture(gesture, callback, null)) onFinished(isCancelled = true)
++        }
++    }
++
++    private fun strokeFor(action: Action): StrokeDescription? {
++        val held = stroke
++        return when (action) {
++            is Action.Down -> {
++                strokeEnd = action.at
++                StrokeDescription(line(action.at, action.at), 0, PRESS_MILLIS, true)
++            }
++            is Action.Move -> {
++                if (held == null || action.to == strokeEnd) return null
++                val path = line(strokeEnd, action.to)
++                strokeEnd = action.to
++                held.continueStroke(path, 0, MOVE_MILLIS, true)
++            }
++            is Action.Up -> {
++                if (held == null) return null
++                val path = line(strokeEnd, action.at)
++                strokeEnd = action.at
++                held.continueStroke(path, 0, PRESS_MILLIS, false)
++            }
++            is Action.LongPress -> {
++                if (held != null) return null
++                val duration = ViewConfiguration.getLongPressTimeout() + 100L
++                StrokeDescription(line(action.at, action.at), 0, duration, false)
++            }
++            is Action.Scroll -> {
++                if (held != null) return null
++                val end = Point(action.from.x, (action.from.y + action.distance).coerceIn(0, action.height - 1))
++                if (end == action.from) return null
++                StrokeDescription(line(action.from, end), 0, SCROLL_MILLIS, false)
++            }
++        }
++    }
++
++    private fun line(from: Point, to: Point) = Path().apply {
++        moveTo(from.x.toFloat(), from.y.toFloat())
++        if (from != to) lineTo(to.x.toFloat(), to.y.toFloat())
++    }
++
++    private val callback = object : AccessibilityService.GestureResultCallback() {
++        override fun onCompleted(gestureDescription: GestureDescription?) = onFinished(isCancelled = false)
++
++        // E.g. the user touched the screen: the finger is up, the rest of a drag is dropped.
++        override fun onCancelled(gestureDescription: GestureDescription?) = onFinished(isCancelled = true)
++    }
++
++    private fun onFinished(isCancelled: Boolean) {
++        isRunning = false
++        if (isCancelled) stroke = null
++        runNext()
++    }
++}
+diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/TrapKeyDetector.kt b/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/TrapKeyDetector.kt
+new file mode 100644
+index 0000000..b062b16
+--- /dev/null
++++ b/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/TrapKeyDetector.kt
+@@ -0,0 +1,37 @@
++package com.atharok.btremote.presentation.services.mouseTrap
++
++import android.view.KeyEvent
++
++private const val TRAP_KEY_DEBOUNCE_MILLIS = 400L
++
++/**
++ * Detects a lone press of the trap key (no other key pressed while it was held, so shortcuts like
++ * Ctrl+C don't count). A bouncing key sends a second press right after the first, so presses
++ * shortly after a toggle are ignored.
++ */
++internal class TrapKeyDetector {
++    private var isTrapKeyAlone = false
++    private var lastToggleTime = Long.MIN_VALUE / 2
++
++    /** Returns true when [event] completes a lone trap key press that should toggle the trap. */
++    fun onKeyEvent(event: KeyEvent, isTrapKey: Boolean): Boolean {
++        when {
++            !isTrapKey -> if (event.action == KeyEvent.ACTION_DOWN) isTrapKeyAlone = false
++            event.action == KeyEvent.ACTION_DOWN -> if (event.repeatCount == 0) isTrapKeyAlone = true
++            event.action == KeyEvent.ACTION_UP -> {
++                val toggle = isTrapKeyAlone && event.eventTime - lastToggleTime >= TRAP_KEY_DEBOUNCE_MILLIS
++                isTrapKeyAlone = false
++                if (toggle) {
++                    lastToggleTime = event.eventTime
++                    return true
++                }
++            }
++        }
++        return false
++    }
++
++    /** A click while the trap key is held (e.g. Ctrl+click) is not a lone press either. */
++    fun onMouseButton() {
++        isTrapKeyAlone = false
++    }
++}
+diff --git a/app/src/main/java/com/atharok/btremote/presentation/viewmodel/RemoteViewModel.kt b/app/src/main/java/com/atharok/btremote/presentation/viewmodel/RemoteViewModel.kt
+index bdd06d7..4fc509c 100644
+--- a/app/src/main/java/com/atharok/btremote/presentation/viewmodel/RemoteViewModel.kt
++++ b/app/src/main/java/com/atharok/btremote/presentation/viewmodel/RemoteViewModel.kt
+@@ -55,23 +55,2 @@ class RemoteViewModel(
+ 
+-    // Mouse trap: a physical mouse captured on the phone. Its movement is sent 1:1, one report per
+-    // event. What doesn't fit in a report (up to one more report's worth) is carried into the next
+-    // one, so fast movements and fine wheel steps aren't lost.
+-    private var trapRemainderX = 0f
+-    private var trapRemainderY = 0f
+-    private var trapRemainderWheel = 0f
+-
+-    val sendTrappedMouseReport: (Int, Float, Float, Float) -> Unit = { buttons, x, y, wheel ->
+-        val totalX = x + trapRemainderX
+-        val totalY = y + trapRemainderY
+-        val totalWheel = wheel + trapRemainderWheel
+-        val xInt = totalX.toInt().coerceIn(-127, 127)
+-        val yInt = totalY.toInt().coerceIn(-127, 127)
+-        val wheelInt = totalWheel.toInt().coerceIn(-127, 127)
+-        trapRemainderX = (totalX - xInt).coerceIn(-127f, 127f)
+-        trapRemainderY = (totalY - yInt).coerceIn(-127f, 127f)
+-        trapRemainderWheel = (totalWheel - wheelInt).coerceIn(-127f, 127f)
+-        val bytes: ByteArray = byteArrayOf(buttons.toByte(), xInt.toByte(), yInt.toByte(), wheelInt.toByte())
+-        sendReport(MOUSE_REPORT_ID, bytes)
+-    }
+-
+     // Keyboard
+diff --git a/app/src/main/java/com/atharok/btremote/ui/screens/MouseTrapScreen.kt b/app/src/main/java/com/atharok/btremote/ui/screens/MouseTrapScreen.kt
+index c20175f..ffdc0af 100644
+--- a/app/src/main/java/com/atharok/btremote/ui/screens/MouseTrapScreen.kt
++++ b/app/src/main/java/com/atharok/btremote/ui/screens/MouseTrapScreen.kt
+@@ -3,2 +3,4 @@ package com.atharok.btremote.ui.screens
+ import android.content.Context
++import android.content.Intent
++import android.provider.Settings
+ import android.view.KeyEvent
+@@ -30,2 +32,3 @@ import androidx.compose.material3.TextButton
+ import androidx.compose.runtime.Composable
++import androidx.compose.runtime.DisposableEffect
+ import androidx.compose.runtime.LaunchedEffect
+@@ -49,2 +52,3 @@ import com.atharok.btremote.common.utils.AppIcons
+ import com.atharok.btremote.domain.entities.DeviceHidConnectionState
++import com.atharok.btremote.presentation.services.mouseTrap.MouseTrapController
+ import com.atharok.btremote.presentation.viewmodel.RemoteViewModel
+@@ -57,3 +61,2 @@ import com.atharok.btremote.ui.views.mouse.HID_BUTTON_RIGHT
+ import com.atharok.btremote.ui.views.mouse.HidKeyCodes
+-import com.atharok.btremote.ui.views.mouse.MouseTrap
+ import com.atharok.btremote.ui.views.mouse.MouseTrapSettings
+@@ -87,3 +90,3 @@ fun MouseTrapScreen(
+ 
+-    var isTrapped by remember { mutableStateOf(false) }
++    val isServiceRunning by MouseTrapController.isServiceRunning.collectAsStateWithLifecycle()
+     var keyRecording: KeyRecording? by remember { mutableStateOf(null) }
+@@ -92,9 +95,2 @@ fun MouseTrapScreen(
+ 
+-    MouseTrap(
+-        isTrapped = isTrapped,
+-        onTrappedChange = { isTrapped = it },
+-        sendMouseReport = remoteViewModel.sendTrappedMouseReport,
+-        sendKeyboardReport = remoteViewModel.sendKeyboardReport
+-    )
+-
+     AppScaffold(
+@@ -126,3 +122,7 @@ fun MouseTrapScreen(
+                 trapKeyName = HidKeyCodes.name(settings.trapKeyId, joinModifierSides = true),
+-                onTrap = { isTrapped = true }
++                isServiceRunning = isServiceRunning,
++                onTrap = MouseTrapController::trap,
++                onOpenAccessibilitySettings = {
++                    context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
++                }
+             )
+@@ -139,2 +139,20 @@ fun MouseTrapScreen(
+ 
++            // ---- Pointer on the phone ----
++            SectionTitle(stringResource(R.string.mouse_trap_phone_pointer))
++            SwitchRow(
++                label = stringResource(R.string.mouse_trap_phone_pointer_switch),
++                checked = settings.phonePointer,
++                onCheckedChange = { checked -> store.update { it.copy(phonePointer = checked) } }
++            )
++            Text(
++                text = stringResource(R.string.mouse_trap_phone_pointer_description),
++                style = MaterialTheme.typography.bodyMedium
++            )
++            if (settings.phonePointer) {
++                Text(stringResource(R.string.mouse_trap_mouse_speed, settings.phonePointerSpeed))
++                SpeedSlider(settings.phonePointerSpeed) { speed -> store.update { it.copy(phonePointerSpeed = speed) } }
++            }
++
++            HorizontalDivider()
++
+             // ---- Mouse ----
+@@ -142,10 +160,3 @@ fun MouseTrapScreen(
+             Text(stringResource(R.string.mouse_trap_mouse_speed, settings.mouseSpeed))
+-            Slider(
+-                value = settings.mouseSpeed,
+-                onValueChange = { speed ->
+-                    store.update { it.copy(mouseSpeed = (speed * 4).roundToInt() / 4f) }
+-                },
+-                valueRange = 0.25f..4f,
+-                steps = 14
+-            )
++            SpeedSlider(settings.mouseSpeed) { speed -> store.update { it.copy(mouseSpeed = speed) } }
+             SwitchRow(
+@@ -235,3 +246,8 @@ fun MouseTrapScreen(
+ @Composable
+-private fun TrapCard(trapKeyName: String, onTrap: () -> Unit) {
++private fun TrapCard(
++    trapKeyName: String,
++    isServiceRunning: Boolean,
++    onTrap: () -> Unit,
++    onOpenAccessibilitySettings: () -> Unit
++) {
+     Card(modifier = Modifier.fillMaxWidth()) {
+@@ -250,4 +266,15 @@ private fun TrapCard(trapKeyName: String, onTrap: () -> Unit) {
+             )
+-            Button(onClick = onTrap, modifier = Modifier.fillMaxWidth()) {
+-                Text(stringResource(R.string.mouse_trap_start))
++            if (isServiceRunning) {
++                Button(onClick = onTrap, modifier = Modifier.fillMaxWidth()) {
++                    Text(stringResource(R.string.mouse_trap_start))
++                }
++            } else {
++                Text(
++                    text = stringResource(R.string.mouse_trap_service_off),
++                    style = MaterialTheme.typography.bodyMedium,
++                    color = MaterialTheme.colorScheme.error
++                )
++                Button(onClick = onOpenAccessibilitySettings, modifier = Modifier.fillMaxWidth()) {
++                    Text(stringResource(R.string.mouse_trap_open_accessibility))
++                }
+             }
+@@ -270,2 +297,12 @@ private fun KeyRow(label: String, keyName: String, onChange: () -> Unit) {
+ 
++@Composable
++private fun SpeedSlider(speed: Float, onSpeedChange: (Float) -> Unit) {
++    Slider(
++        value = speed,
++        onValueChange = { onSpeedChange((it * 4).roundToInt() / 4f) },
++        valueRange = 0.25f..4f,
++        steps = 14
++    )
++}
++
+ @Composable
+@@ -329,2 +366,8 @@ private fun KeyRecordingDialog(
+ ) {
++    // The keys are for this dialog now, not for the trap.
++    DisposableEffect(Unit) {
++        MouseTrapController.isSuspended = true
++        onDispose { MouseTrapController.isSuspended = false }
++    }
++
+     val focusRequester = remember { FocusRequester() }
+diff --git a/app/src/main/java/com/atharok/btremote/ui/screens/RemoteScreen.kt b/app/src/main/java/com/atharok/btremote/ui/screens/RemoteScreen.kt
+index 7c448fb..b1cd4e6 100644
+--- a/app/src/main/java/com/atharok/btremote/ui/screens/RemoteScreen.kt
++++ b/app/src/main/java/com/atharok/btremote/ui/screens/RemoteScreen.kt
+@@ -69,3 +69,2 @@ import com.atharok.btremote.ui.views.remoteNavigation.RemoteDirectionalPadNaviga
+ import com.atharok.btremote.ui.views.remoteNavigation.RemoteSwipeNavigation
+-import com.atharok.btremote.ui.views.mouse.MouseTrap
+ import org.koin.androidx.compose.koinViewModel
+@@ -105,11 +104,2 @@ fun RemoteScreen(
+ 
+-    // Mouse trap
+-    var isMouseTrapped: Boolean by remember { mutableStateOf(false) }
+-    MouseTrap(
+-        isTrapped = isMouseTrapped,
+-        onTrappedChange = { isMouseTrapped = it },
+-        sendMouseReport = remoteViewModel.sendTrappedMouseReport,
+-        sendKeyboardReport = remoteViewModel.sendKeyboardReport
+-    )
+-
+     PhysicalVolumeButtonsHandler(
+diff --git a/app/src/main/java/com/atharok/btremote/ui/views/mouse/MouseTrap.kt b/app/src/main/java/com/atharok/btremote/ui/views/mouse/MouseTrap.kt
+deleted file mode 100644
+index f2e34d5..0000000
+--- a/app/src/main/java/com/atharok/btremote/ui/views/mouse/MouseTrap.kt
++++ /dev/null
+@@ -1,241 +0,0 @@
+-package com.atharok.btremote.ui.views.mouse
+-
+-import android.content.Context
+-import android.view.InputDevice
+-import android.view.KeyEvent
+-import android.view.MotionEvent
+-import android.view.View
+-import android.view.ViewGroup
+-import android.view.ViewTreeObserver
+-import android.widget.Toast
+-import androidx.compose.runtime.Composable
+-import androidx.compose.runtime.DisposableEffect
+-import androidx.compose.runtime.getValue
+-import androidx.compose.runtime.remember
+-import androidx.compose.runtime.rememberUpdatedState
+-import androidx.compose.ui.platform.LocalContext
+-import androidx.compose.ui.platform.LocalView
+-import androidx.lifecycle.compose.collectAsStateWithLifecycle
+-import com.atharok.btremote.R
+-import androidx.core.view.ViewCompat
+-import androidx.core.view.doOnLayout
+-
+-private const val TRAP_KEY_DEBOUNCE_MILLIS = 400L
+-
+-/**
+- * Detects a lone press of the trap key (no other key pressed while it was held, so shortcuts like
+- * Ctrl+C don't count). A bouncing key sends a second press right after the first, so presses
+- * shortly after a toggle are ignored.
+- */
+-private class TrapKeyDetector {
+-    private var isTrapKeyAlone = false
+-    private var lastToggleTime = Long.MIN_VALUE / 2
+-
+-    /** Returns true when [event] completes a lone trap key press that should toggle the trap. */
+-    fun onKeyEvent(event: KeyEvent, isTrapKey: Boolean): Boolean {
+-        when {
+-            !isTrapKey -> if (event.action == KeyEvent.ACTION_DOWN) isTrapKeyAlone = false
+-            event.action == KeyEvent.ACTION_DOWN -> if (event.repeatCount == 0) isTrapKeyAlone = true
+-            event.action == KeyEvent.ACTION_UP -> {
+-                val toggle = isTrapKeyAlone && event.eventTime - lastToggleTime >= TRAP_KEY_DEBOUNCE_MILLIS
+-                isTrapKeyAlone = false
+-                if (toggle) {
+-                    lastToggleTime = event.eventTime
+-                    return true
+-                }
+-            }
+-        }
+-        return false
+-    }
+-}
+-
+-/**
+- * Mouse trap with the user's settings, a message when it traps or releases, and [isTrapped] state
+- * owned by the caller.
+- */
+-@Composable
+-fun MouseTrap(
+-    isTrapped: Boolean,
+-    onTrappedChange: (Boolean) -> Unit,
+-    sendMouseReport: (buttons: Int, x: Float, y: Float, wheel: Float) -> Unit,
+-    sendKeyboardReport: (ByteArray) -> Unit,
+-    context: Context = LocalContext.current
+-) {
+-    val store = remember { MouseTrapSettingsStore.get(context) }
+-    val settings by store.settings.collectAsStateWithLifecycle()
+-
+-    MouseTrapHandler(
+-        isTrapped = isTrapped,
+-        onTrappedChange = { trapped ->
+-            if (trapped != isTrapped) {
+-                onTrappedChange(trapped)
+-                Toast.makeText(
+-                    context,
+-                    context.getString(
+-                        if (trapped) R.string.mouse_trap_captured else R.string.mouse_trap_released,
+-                        HidKeyCodes.name(settings.trapKeyId, joinModifierSides = true)
+-                    ),
+-                    Toast.LENGTH_SHORT
+-                ).show()
+-            }
+-        },
+-        settings = settings,
+-        sendMouseReport = sendMouseReport,
+-        sendKeyboardReport = sendKeyboardReport
+-    )
+-}
+-
+-/**
+- * Mouse trap: pressing the trap key (alone) on a keyboard attached to the phone captures the mouse
+- * and the keyboard attached to the phone, and all their input is sent to the connected Bluetooth
+- * host. Pressing it again releases them. Android also releases them when the app loses focus.
+- */
+-@Composable
+-fun MouseTrapHandler(
+-    isTrapped: Boolean,
+-    onTrappedChange: (Boolean) -> Unit,
+-    settings: MouseTrapSettings,
+-    sendMouseReport: (buttons: Int, x: Float, y: Float, wheel: Float) -> Unit,
+-    sendKeyboardReport: (ByteArray) -> Unit,
+-    view: View = LocalView.current
+-) {
+-    val currentIsTrapped by rememberUpdatedState(isTrapped)
+-    val currentOnTrappedChange by rememberUpdatedState(onTrappedChange)
+-    val currentSendMouseReport by rememberUpdatedState(sendMouseReport)
+-    val currentSendKeyboardReport by rememberUpdatedState(sendKeyboardReport)
+-    val currentSettings by rememberUpdatedState(settings)
+-    val trapKeyDetector = remember { TrapKeyDetector() }
+-    fun isTrapKey(event: KeyEvent) = HidKeyCodes.isSameKey(HidKeyCodes.keyId(event), currentSettings.trapKeyId)
+-
+-    // While not trapped: a lone trap key press traps the mouse and keyboard.
+-    DisposableEffect(view) {
+-        val keyListener = ViewCompat.OnUnhandledKeyEventListenerCompat { _, event ->
+-            val isTrapKey = isTrapKey(event)
+-            if (trapKeyDetector.onKeyEvent(event, isTrapKey)) {
+-                currentOnTrappedChange(!currentIsTrapped)
+-            }
+-            isTrapKey
+-        }
+-        ViewCompat.addOnUnhandledKeyEventListener(view, keyListener)
+-        onDispose {
+-            ViewCompat.removeOnUnhandledKeyEventListener(view, keyListener)
+-        }
+-    }
+-
+-    DisposableEffect(view, isTrapped) {
+-        if (!isTrapped) return@DisposableEffect onDispose {}
+-        val root = view.rootView as? ViewGroup ?: return@DisposableEffect onDispose {}
+-
+-        // Android delivers captured mouse events and key events along the focus chain, and Compose
+-        // often has nothing focused (e.g. in touch mode). So while trapped, a plain invisible view
+-        // is added to the window; it takes the focus and receives both.
+-        val trapView = View(view.context).apply {
+-            isFocusable = true
+-            isFocusableInTouchMode = true
+-        }
+-
+-        // ---- Mouse ----
+-        var buttons = 0
+-        trapView.setOnCapturedPointerListener { _, event ->
+-            if (!event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) return@setOnCapturedPointerListener false
+-
+-            val settings = currentSettings
+-            val buttonState = event.buttonState
+-            buttons = 0
+-            if (buttonState and MotionEvent.BUTTON_PRIMARY != 0) buttons = buttons or settings.buttonMap[0]
+-            if (buttonState and MotionEvent.BUTTON_SECONDARY != 0) buttons = buttons or settings.buttonMap[1]
+-            if (buttonState and MotionEvent.BUTTON_TERTIARY != 0) buttons = buttons or settings.buttonMap[2]
+-
+-            var dx = 0f
+-            var dy = 0f
+-            var wheel = 0f
+-            if (event.actionMasked == MotionEvent.ACTION_SCROLL) {
+-                wheel = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+-            } else {
+-                // In capture mode X/Y are relative; one event can hold several batched samples.
+-                for (i in 0 until event.historySize) {
+-                    dx += event.getHistoricalX(i)
+-                    dy += event.getHistoricalY(i)
+-                }
+-                dx += event.x
+-                dy += event.y
+-            }
+-            if (settings.invertWheel) wheel = -wheel
+-            currentSendMouseReport(buttons, dx * settings.mouseSpeed, dy * settings.mouseSpeed, wheel)
+-            true
+-        }
+-
+-        // ---- Keyboard ----
+-        // The report holds the modifier bits and one key: the last pressed key still held.
+-        var modifiers = 0
+-        val pressedKeys = LinkedHashSet<Int>()
+-        fun sendKeyboardState() {
+-            currentSendKeyboardReport(byteArrayOf(modifiers.toByte(), (pressedKeys.lastOrNull() ?: 0).toByte()))
+-        }
+-        trapView.setOnKeyListener { _, _, event ->
+-            val physicalKeyId = HidKeyCodes.keyId(event)
+-            val isTrapKey = isTrapKey(event)
+-            val toggle = trapKeyDetector.onKeyEvent(event, isTrapKey)
+-            // Keys the host can't receive (volume, media...) are left to the phone.
+-            if (!isTrapKey && !HidKeyCodes.isSendable(physicalKeyId) && physicalKeyId !in currentSettings.keyRemaps) {
+-                return@setOnKeyListener false
+-            }
+-
+-            // A trap key that is a modifier (e.g. Ctrl) is also sent, so shortcuts like Ctrl+C
+-            // still reach the host. Any other trap key stays with the trap.
+-            val keyId = when {
+-                isTrapKey && HidKeyCodes.modifierBit(physicalKeyId) == 0 -> 0
+-                else -> currentSettings.keyRemaps[physicalKeyId] ?: physicalKeyId
+-            }
+-            val modifierBit = HidKeyCodes.modifierBit(keyId)
+-            val usage = if (modifierBit == 0) HidKeyCodes.usage(keyId) else 0
+-            if (modifierBit == 0 && usage == 0) { // disabled key
+-                if (toggle) currentOnTrappedChange(false)
+-                return@setOnKeyListener true
+-            }
+-
+-            when (event.action) {
+-                KeyEvent.ACTION_DOWN -> if (event.repeatCount == 0) { // the host repeats keys itself
+-                    if (modifierBit != 0) modifiers = modifiers or modifierBit
+-                    else { pressedKeys.remove(usage); pressedKeys.add(usage) }
+-                    sendKeyboardState()
+-                }
+-                KeyEvent.ACTION_UP -> {
+-                    if (modifierBit != 0) modifiers = modifiers and modifierBit.inv()
+-                    else pressedKeys.remove(usage)
+-                    sendKeyboardState()
+-                }
+-            }
+-            if (toggle) currentOnTrappedChange(false)
+-            true
+-        }
+-
+-        root.addView(trapView, ViewGroup.LayoutParams(1, 1))
+-        // The view can only take the focus once it has been laid out.
+-        trapView.doOnLayout {
+-            if (trapView.isAttachedToWindow) {
+-                trapView.requestFocus()
+-                trapView.requestPointerCapture()
+-            }
+-        }
+-
+-        // Android drops the capture when the window loses focus (Home, notifications, dialogs...).
+-        val windowFocusListener = ViewTreeObserver.OnWindowFocusChangeListener { hasFocus ->
+-            if (!hasFocus) currentOnTrappedChange(false)
+-        }
+-        view.viewTreeObserver.addOnWindowFocusChangeListener(windowFocusListener)
+-
+-        onDispose {
+-            view.viewTreeObserver.removeOnWindowFocusChangeListener(windowFocusListener)
+-            trapView.setOnCapturedPointerListener(null)
+-            trapView.setOnKeyListener(null)
+-            trapView.releasePointerCapture()
+-            root.removeView(trapView)
+-            // Don't leave a button or key stuck down on the host.
+-            if (buttons != 0) currentSendMouseReport(0, 0f, 0f, 0f)
+-            if (modifiers != 0 || pressedKeys.isNotEmpty()) {
+-                currentSendKeyboardReport(byteArrayOf(0, 0))
+-            }
+-        }
+-    }
+-}
+diff --git a/app/src/main/java/com/atharok/btremote/ui/views/mouse/MouseTrapSettings.kt b/app/src/main/java/com/atharok/btremote/ui/views/mouse/MouseTrapSettings.kt
+index 45f298d..b01f669 100644
+--- a/app/src/main/java/com/atharok/btremote/ui/views/mouse/MouseTrapSettings.kt
++++ b/app/src/main/java/com/atharok/btremote/ui/views/mouse/MouseTrapSettings.kt
+@@ -20,3 +20,6 @@ data class MouseTrapSettings(
+     /** Physical key id -> key id sent to the host instead (0 = key disabled). */
+-    val keyRemaps: Map<Int, Int> = emptyMap()
++    val keyRemaps: Map<Int, Int> = emptyMap(),
++    /** Whether the mouse is also captured while not trapped, moving the app's own pointer. */
++    val phonePointer: Boolean = true,
++    val phonePointerSpeed: Float = 1f
+ )
+@@ -55,3 +58,5 @@ class MouseTrapSettingsStore private constructor(context: Context) {
+                 ?.toMap()
+-                ?: defaults.keyRemaps
++                ?: defaults.keyRemaps,
++            phonePointer = prefs.getBoolean(PHONE_POINTER, defaults.phonePointer),
++            phonePointerSpeed = prefs.getFloat(PHONE_POINTER_SPEED, defaults.phonePointerSpeed)
+         )
+@@ -66,2 +71,4 @@ class MouseTrapSettingsStore private constructor(context: Context) {
+             .putString(KEY_REMAPS, settings.keyRemaps.entries.joinToString(";") { "${it.key}:${it.value}" })
++            .putBoolean(PHONE_POINTER, settings.phonePointer)
++            .putFloat(PHONE_POINTER_SPEED, settings.phonePointerSpeed)
+             .apply()
+@@ -75,2 +82,4 @@ class MouseTrapSettingsStore private constructor(context: Context) {
+         private const val KEY_REMAPS = "key_remaps"
++        private const val PHONE_POINTER = "phone_pointer"
++        private const val PHONE_POINTER_SPEED = "phone_pointer_speed"
+ 
+diff --git a/app/src/main/res/values-de/strings.xml b/app/src/main/res/values-de/strings.xml
+index ba7e235..43505d5 100644
+--- a/app/src/main/res/values-de/strings.xml
++++ b/app/src/main/res/values-de/strings.xml
+@@ -249,2 +249,8 @@
+     <string name="mouse_trap_reset">Auf Standard zurücksetzen</string>
++    <string name="mouse_trap_phone_pointer">Mauszeiger auf dem Handy</string>
++    <string name="mouse_trap_phone_pointer_switch">Maus immer fangen und eigenen Zeiger zeigen</string>
++    <string name="mouse_trap_phone_pointer_description">Linksklick tippt, Rechtsklick drückt lange, das Mausrad wischt, die mittlere Taste geht zum Startbildschirm. Schalte das aus, wenn du auf dem Handy die Bildschirmtastatur brauchst, solange eine Maus angeschlossen ist.</string>
++    <string name="mouse_trap_service_off">Schalte zuerst „Mouse Trap“ in den Bedienungshilfen ein.</string>
++    <string name="mouse_trap_open_accessibility">Bedienungshilfen öffnen</string>
++    <string name="mouse_trap_service_description">Fängt Maus und Tastatur, die am Handy angeschlossen sind, und schickt ihre Eingaben an das verbundene Bluetooth-Gerät. Auf dem Handy zeigt der Dienst einen eigenen Mauszeiger und macht aus Klicks Berührungen.\n\nSolange der Dienst an ist, sieht er alle Tastendrücke angeschlossener Tastaturen. Er speichert sie nicht und schickt sie nur an das verbundene Gerät, solange die Tastatur gefangen ist. Bildschirminhalte liest er nicht.</string>
+ </resources>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 6f3cdd1..dd74ef2 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -358,2 +358,8 @@
+     <string name="mouse_trap_reset">Reset to defaults</string>
++    <string name="mouse_trap_phone_pointer">Pointer on the phone</string>
++    <string name="mouse_trap_phone_pointer_switch">Always capture the mouse and show an own pointer</string>
++    <string name="mouse_trap_phone_pointer_description">Left click taps, right click presses and holds, the wheel swipes, the middle button goes to the home screen. Turn this off if you need the on-screen keyboard while a mouse is attached.</string>
++    <string name="mouse_trap_service_off">Turn on \"Mouse Trap\" in the accessibility settings first.</string>
++    <string name="mouse_trap_open_accessibility">Open accessibility settings</string>
++    <string name="mouse_trap_service_description">Captures the mouse and keyboard attached to the phone and sends their input to the connected Bluetooth device. On the phone, the service shows its own mouse pointer and turns clicks into touches.\n\nWhile it is on, the service sees all key presses of attached keyboards. It does not store them, and only sends them to the connected device while the keyboard is trapped. It does not read the content of the screen.</string>
+ </resources>
+diff --git a/app/src/main/res/xml/mouse_trap_accessibility_service.xml b/app/src/main/res/xml/mouse_trap_accessibility_service.xml
+new file mode 100644
+index 0000000..e272209
+--- /dev/null
++++ b/app/src/main/res/xml/mouse_trap_accessibility_service.xml
+@@ -0,0 +1,10 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- Only keys and gestures: the service neither listens to events of other apps nor reads their content. -->
++<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
++    android:accessibilityFeedbackType="feedbackGeneric"
++    android:accessibilityFlags="flagRequestFilterKeyEvents"
++    android:canPerformGestures="true"
++    android:canRequestFilterKeyEvents="true"
++    android:canRetrieveWindowContent="false"
++    android:description="@string/mouse_trap_service_description"
++    android:settingsActivity="com.atharok.btremote.presentation.activities.MainActivity" />
