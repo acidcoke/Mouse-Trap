@@ -31,10 +31,10 @@ index c4617e3..79f5497 100644
 -    }
  }
 diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt b/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
-index bdb47a1..b37a1e2 100644
+index bdb47a1..33acb24 100644
 --- a/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
 +++ b/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
-@@ -1,27 +1,38 @@
+@@ -1,153 +1,486 @@
  package com.atharok.btremote.presentation.services
  
  import android.accessibilityservice.AccessibilityService
@@ -85,10 +85,11 @@ index bdb47a1..b37a1e2 100644
  import kotlinx.coroutines.CoroutineScope
  import kotlinx.coroutines.Dispatchers
  import kotlinx.coroutines.SupervisorJob
-@@ -29,125 +40,381 @@ import kotlinx.coroutines.cancel
+ import kotlinx.coroutines.cancel
  import kotlinx.coroutines.launch
  import org.koin.android.ext.android.inject
- 
++import kotlin.math.abs
++
 +/** How long the app below keeps the focus after the last key typed on the phone. */
 +private const val TYPING_MILLIS = 2_000L
 +
@@ -96,9 +97,18 @@ index bdb47a1..b37a1e2 100644
 +private const val FOCUS_CHANGE_MILLIS = 50L
 +private const val BACK_MILLIS = 400L
 +
++/**
++ * After the screen turned on, how long to wait for the mouse to move, and if it did, how long it
++ * must rest before the screen turns off again.
++ */
++private const val WAKE_CHECK_MILLIS = 500L
++
++/** Movement that counts as moving the mouse, not as the jolt of a click. */
++private const val WAKE_MOVEMENT = 10f
++
 +private const val POINTER_HIDE_MILLIS = 5_000L
 +private const val SCROLL_STEP_DP = 90
-+
+ 
  /**
 - * Mouse trap everywhere in the system: while a host is connected, a lone press of the trap key in
 - * any app traps the mouse and keyboard attached to the phone. An invisible overlay window takes
@@ -146,6 +156,9 @@ index bdb47a1..b37a1e2 100644
 +    /** The capture is paused so that the app below gets the focus (typing, back). */
 +    private var isPaused = false
 +    private var captureOverlay: CaptureOverlay? = null
++    /** From the screen turning off until it is clear what woke the phone. */
++    private var isWakeCheck = false
++    private var wakeMovement = 0f
 +
 +    // ---- Lifecycle ----
  
@@ -209,6 +222,7 @@ index bdb47a1..b37a1e2 100644
 +        handler.removeCallbacksAndMessages(null)
 +        isTrapped = false
 +        isPaused = false
++        isWakeCheck = false
 +        hostInput.releaseAll()
 +        removeCapture()
 +    }
@@ -250,13 +264,13 @@ index bdb47a1..b37a1e2 100644
 +    /** Adds or removes the capturing window to match the current state. */
 +    fun refresh() {
 +        if (scope == null) return
-+        val shouldCapture = hasMouse && !isLocked && !isPaused && !MouseTrapController.isSuspended &&
-+                (isTrapped || settings.phonePointer)
++        val shouldCapture = hasMouse && (isWakeCheck ||
++                !isLocked && !isPaused && !MouseTrapController.isSuspended && (isTrapped || settings.phonePointer))
 +        if (!shouldCapture) {
 +            removeCapture()
 +        } else if (captureOverlay == null) {
 +            captureOverlay = CaptureOverlay(this, windowManager, ::onMouse, ::onCaptureChange, ::onFocusLost, ::onBack)
-+                .also { it.show() }
++                .takeIf { it.show() }
 +        }
 +    }
  
@@ -278,7 +292,6 @@ index bdb47a1..b37a1e2 100644
 -                // Another window took the focus (notifications, a dialog...): Android drops the
 -                // capture, so let go of the keyboard too.
 -                handler.post { release(showMessage = true) }
--            }
 +    private fun removeCapture() {
 +        val overlay = captureOverlay ?: return
 +        captureOverlay = null
@@ -288,7 +301,7 @@ index bdb47a1..b37a1e2 100644
 +
 +    private fun onCaptureChange(hasCapture: Boolean) {
 +        if (captureOverlay == null) return
-+        if (!hasCapture) onCaptureLost() else if (!isTrapped) showPointer()
++        if (!hasCapture) onCaptureLost() else if (!isTrapped && !isWakeCheck) showPointer()
 +    }
 +
 +    /**
@@ -325,14 +338,18 @@ index bdb47a1..b37a1e2 100644
 +    /** Whether a mouse (or another pointing device, like a touchpad) is attached to the phone. */
 +    private fun isMouseConnected(): Boolean = InputDevice.getDeviceIds().any { id ->
 +        val device = InputDevice.getDevice(id) ?: return@any false
-+        !device.isVirtual && (device.supportsSource(InputDevice.SOURCE_MOUSE) ||
++        !device.isVirtual && (isMouse(device) ||
 +                device.supportsSource(InputDevice.SOURCE_TOUCHPAD))
 +    }
++
++    /** While captured, a mouse counts as MOUSE_RELATIVE instead of MOUSE. */
++    private fun isMouse(device: InputDevice): Boolean =
++        device.supportsSource(InputDevice.SOURCE_MOUSE) || device.supportsSource(InputDevice.SOURCE_MOUSE_RELATIVE)
 +
 +    /** Whether there is a mouse to capture. */
 +    private fun findMouse(): Boolean = InputDevice.getDeviceIds().any { id ->
 +        val device = InputDevice.getDevice(id) ?: return@any false
-+        device.supportsSource(InputDevice.SOURCE_MOUSE) && !device.isVirtual &&
++        isMouse(device) && !device.isVirtual &&
 +                (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || device.isExternal)
 +    }
 +
@@ -344,8 +361,37 @@ index bdb47a1..b37a1e2 100644
 +        private fun update() {
 +            hasMouse = findMouse()
 +            refresh()
++        }
++    }
++
++    // On the lock screen the mouse and keyboard belong to the phone: a password typed there must
++    // never reach the host.
++    private val screenReceiver = object : BroadcastReceiver() {
++        override fun onReceive(context: Context, intent: Intent) {
++            isLocked = when (intent.action) {
++                Intent.ACTION_SCREEN_OFF -> true
++                Intent.ACTION_USER_PRESENT -> false
++                else -> getSystemService(KeyguardManager::class.java).isKeyguardLocked
++            }
++            if (isLocked) setTrapped(false)
++            handler.removeCallbacks(wakeDecisionRunnable)
++            when (intent.action) {
++                Intent.ACTION_SCREEN_OFF -> {
++                    wakeMovement = 0f
++                    isWakeCheck = hasMouse
++                }
++                Intent.ACTION_USER_PRESENT -> isWakeCheck = false
++                else -> if (isWakeCheck) scheduleWakeDecision()
+             }
++            refresh()
          }
 +    }
++
++    // ---- Waking up ----
++
++    // Android turns the screen on as soon as the mouse moves, and no app can prevent that. Only a
++    // click should wake the phone, so if it was a mere movement the screen turns off again. That
++    // waits until the mouse rests, because moving on would wake the phone again at once.
  
 -        val params = WindowManager.LayoutParams(
 -            1, 1,
@@ -357,22 +403,34 @@ index bdb47a1..b37a1e2 100644
 -            // Practically invisible. Not 0: Android then treats the window as invisible and it
 -            // can't take the focus, so the mouse wouldn't be captured.
 -            alpha = 0.01f
-+    // On the lock screen the mouse and keyboard belong to the phone: a password typed there must
-+    // never reach the host.
-+    private val screenReceiver = object : BroadcastReceiver() {
-+        override fun onReceive(context: Context, intent: Intent) {
-+            isLocked = when (intent.action) {
-+                Intent.ACTION_SCREEN_OFF -> true
-+                Intent.ACTION_USER_PRESENT -> false
-+                else -> getSystemService(KeyguardManager::class.java).isKeyguardLocked
-+            }
-+            if (isLocked) setTrapped(false)
-+            refresh()
++    private fun checkWake(event: MotionEvent) {
++        if (event.buttonState != 0) return endWakeCheck()
++        if (event.actionMasked == MotionEvent.ACTION_MOVE) wakeMovement += abs(event.x) + abs(event.y)
++        scheduleWakeDecision()
++    }
++
++    private fun scheduleWakeDecision() {
++        handler.removeCallbacks(wakeDecisionRunnable)
++        handler.postDelayed(wakeDecisionRunnable, WAKE_CHECK_MILLIS)
++    }
++
++    private val wakeDecisionRunnable = Runnable {
++        if (wakeMovement >= WAKE_MOVEMENT) {
++            wakeMovement = 0f
++            performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
++        } else {
++            endWakeCheck()
          }
 -        try {
 -            windowManager.addView(view, params)
 -        } catch (exception: Exception) {
 -            return
++    }
++
++    private fun endWakeCheck() {
++        handler.removeCallbacks(wakeDecisionRunnable)
++        isWakeCheck = false
++        refresh()
 +    }
 +
 +    private fun screenSize() = Point().also {
@@ -387,6 +445,7 @@ index bdb47a1..b37a1e2 100644
 +
 +    override fun onKeyEvent(event: KeyEvent): Boolean {
 +        if (scope == null || MouseTrapController.isSuspended) return false
++        if (isWakeCheck) endWakeCheck() // someone is typing
 +        val keyId = HidKeyCodes.keyId(event)
 +        val isTrapKey = HidKeyCodes.isSameKey(keyId, settings.trapKeyId)
 +        val toggle = trapKeyDetector.onKeyEvent(event, isTrapKey)
@@ -454,6 +513,10 @@ index bdb47a1..b37a1e2 100644
 +
 +    private fun onMouse(event: MotionEvent): Boolean {
 +        if (!event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) return false
++        if (isWakeCheck) {
++            checkWake(event)
++            return true
++        }
 +        val previousButtons = buttonState
 +        buttonState = event.buttonState
 +        if (buttonState != previousButtons) trapKeyDetector.onMouseButton()
@@ -477,16 +540,8 @@ index bdb47a1..b37a1e2 100644
 +        }
 +        if (isTrapped) moveHostMouse(dx, dy, wheel) else movePhonePointer(previousButtons, dx, dy, wheel)
 +        return true
-     }
- 
--    companion object {
--        fun isEnabled(context: Context): Boolean {
--            val enabled = Settings.Secure.getString(
--                context.contentResolver,
--                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
--            ) ?: return false
--            val component = ComponentName(context, MouseTrapAccessibilityService::class.java)
--            return enabled.split(':').any { ComponentName.unflattenFromString(it) == component }
++    }
++
 +    private fun moveHostMouse(dx: Float, dy: Float, wheel: Float) {
 +        val settings = settings
 +        var buttons = 0
@@ -499,8 +554,16 @@ index bdb47a1..b37a1e2 100644
 +            dy * settings.mouseSpeed,
 +            if (settings.invertWheel) -wheel else wheel
 +        )
-+    }
-+
+     }
+ 
+-    companion object {
+-        fun isEnabled(context: Context): Boolean {
+-            val enabled = Settings.Secure.getString(
+-                context.contentResolver,
+-                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+-            ) ?: return false
+-            val component = ComponentName(context, MouseTrapAccessibilityService::class.java)
+-            return enabled.split(':').any { ComponentName.unflattenFromString(it) == component }
 +    // ---- The phone's own pointer ----
 +
 +    private var pointerX = 0f
@@ -514,6 +577,7 @@ index bdb47a1..b37a1e2 100644
 +        pointerX = (pointerX + dx * speed).coerceIn(0f, screen.x - 1f)
 +        pointerY = (pointerY + dy * speed).coerceIn(0f, screen.y - 1f)
 +        val position = pointerPosition()
++        pointer.isTouching = buttonState and (MotionEvent.BUTTON_PRIMARY or MotionEvent.BUTTON_SECONDARY) != 0
 +        showPointer()
 +
 +        fun isDown(button: Int) = buttonState and button != 0
@@ -536,6 +600,7 @@ index bdb47a1..b37a1e2 100644
 +    private fun releaseButtons() {
 +        if (buttonState and MotionEvent.BUTTON_PRIMARY != 0) touchGestures.up(pointerPosition())
 +        buttonState = 0
++        pointer.isTouching = false
 +        hostInput.releaseButtons()
 +    }
 +
@@ -632,10 +697,10 @@ index 0000000..f2f68ff
 +}
 diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/MouseOverlays.kt b/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/MouseOverlays.kt
 new file mode 100644
-index 0000000..4c6e7fa
+index 0000000..49d17c5
 --- /dev/null
 +++ b/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/MouseOverlays.kt
-@@ -0,0 +1,191 @@
+@@ -0,0 +1,219 @@
 +package com.atharok.btremote.presentation.services.mouseTrap
 +
 +import android.annotation.SuppressLint
@@ -643,7 +708,6 @@ index 0000000..4c6e7fa
 +import android.graphics.Canvas
 +import android.graphics.Color
 +import android.graphics.Paint
-+import android.graphics.Path
 +import android.graphics.PixelFormat
 +import android.graphics.Point
 +import android.os.Build
@@ -672,6 +736,18 @@ index 0000000..4c6e7fa
 +        layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
 +    }
 +}
++
++/**
++ * Adds an overlay and returns whether that worked. While Android disconnects the service (turned
++ * off, app updated...) it already refuses new windows, before the service is told.
++ */
++private fun WindowManager.addOverlay(view: View, params: WindowManager.LayoutParams): Boolean =
++    try {
++        addView(view, params)
++        true
++    } catch (_: WindowManager.BadTokenException) {
++        false
++    }
 +
 +/**
 + * Invisible 1x1 window that holds the input focus, because Android only lets the focused window
@@ -704,7 +780,7 @@ index 0000000..4c6e7fa
 +
 +    private var backCallback: OnBackInvokedCallback? = null
 +
-+    fun show() {
++    fun show(): Boolean {
 +        // ALT_FOCUSABLE_IM: the window has no use for the on-screen keyboard.
 +        val flags = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
 +                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
@@ -714,7 +790,7 @@ index 0000000..4c6e7fa
 +            // can't take the focus, so the mouse wouldn't be captured.
 +            alpha = 0.01f
 +        }
-+        windowManager.addView(this, params)
++        return windowManager.addOverlay(this, params)
 +    }
 +
 +    /** Removes the window right away, so the focus returns to the app below. */
@@ -767,44 +843,44 @@ index 0000000..4c6e7fa
 +    }
 +}
 +
-+/** The mouse pointer drawn on the phone. Touches go through it. */
++private const val POINTER_SIZE_DP = 40
++private const val RING_RADIUS_DP = 17f
++private const val PRESSED_RING_RADIUS_DP = 13f
++private const val DOT_RADIUS_DP = 3.5f
++
++/**
++ * The mouse pointer drawn on the phone: a circle with a dot, like AssistiveTouch on iOS. The dot
++ * marks where the touch lands; while a button is held, the circle shrinks and darkens like a
++ * finger pressing down. Touches go through it.
++ */
 +@SuppressLint("ViewConstructor")
 +internal class PointerOverlay(context: Context, private val windowManager: WindowManager) : View(context) {
 +
++    var isTouching = false
++        set(value) {
++            if (field == value) return
++            field = value
++            invalidate()
++        }
++
 +    private val scale = resources.displayMetrics.density
-+    private val arrow = Path().apply {
-+        moveTo(1f, 1f)
-+        lineTo(1f, 17f)
-+        lineTo(5f, 13.5f)
-+        lineTo(7.7f, 19.5f)
-+        lineTo(10.3f, 18.3f)
-+        lineTo(7.7f, 12.5f)
-+        lineTo(13f, 12.3f)
-+        close()
-+    }
-+    private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK }
-+    private val outline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-+        color = Color.WHITE
-+        style = Paint.Style.STROKE
-+        strokeWidth = 1.5f
-+        strokeJoin = Paint.Join.ROUND
-+    }
++    private val size = (POINTER_SIZE_DP * scale).toInt()
++    private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
++    private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
 +
 +    private val params = overlayParams(
-+        (15 * scale).toInt(),
-+        (21 * scale).toInt(),
++        size,
++        size,
 +        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
 +    )
 +    private var isShown = false
 +    private var isMoveScheduled = false
 +
 +    fun showAt(position: Point) {
-+        // The tip of the arrow is 1 unit inside the window.
-+        params.x = position.x - scale.toInt()
-+        params.y = position.y - scale.toInt()
++        params.x = position.x - size / 2
++        params.y = position.y - size / 2
 +        if (!isShown) {
-+            isShown = true
-+            windowManager.addView(this, params)
++            isShown = windowManager.addOverlay(this, params)
 +        } else if (!isMoveScheduled) { // a mouse reports far more often than the screen refreshes
 +            isMoveScheduled = true
 +            postOnAnimation {
@@ -822,9 +898,26 @@ index 0000000..4c6e7fa
 +    }
 +
 +    override fun onDraw(canvas: Canvas) {
-+        canvas.scale(scale, scale)
-+        canvas.drawPath(arrow, fill)
-+        canvas.drawPath(arrow, outline)
++        val center = size / 2f
++        val radius = (if (isTouching) PRESSED_RING_RADIUS_DP else RING_RADIUS_DP) * scale
++
++        fill.color = Color.argb(if (isTouching) 130 else 60, 60, 60, 60)
++        canvas.drawCircle(center, center, radius, fill)
++
++        // A dark ring with a white one inside, so it stands out on any background.
++        drawRing(canvas, center, radius, width = 4f, color = Color.argb(110, 0, 0, 0))
++        drawRing(canvas, center, radius, width = 2f, color = Color.WHITE)
++
++        fill.color = Color.argb(110, 0, 0, 0)
++        canvas.drawCircle(center, center, (DOT_RADIUS_DP + 1f) * scale, fill)
++        fill.color = Color.WHITE
++        canvas.drawCircle(center, center, DOT_RADIUS_DP * scale, fill)
++    }
++
++    private fun drawRing(canvas: Canvas, center: Float, radius: Float, width: Float, color: Int) {
++        stroke.strokeWidth = width * scale
++        stroke.color = color
++        canvas.drawCircle(center, center, radius, stroke)
 +    }
 +}
 diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/MouseTrapController.kt b/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/MouseTrapController.kt
