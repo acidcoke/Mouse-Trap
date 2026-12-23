@@ -35,7 +35,7 @@ The mouse trap runs as an Android accessibility service, so it works on top of e
 
 - **Trapped** (press the trap key, Ctrl by default): the mouse and keyboard attached to the phone control the connected device. This ends when the device disconnects or the phone locks.
 - **Not trapped**: the mouse moves the app's own pointer on the phone, a circle with a dot. Left click taps, right click presses and holds, the wheel swipes, and the middle button goes to the home screen. The on-screen keyboard may not work in this mode; the pointer can be turned off in the app.
-- **Screen off**: Android wakes the phone as soon as the mouse moves, and an app can't prevent that. The service covers the screen in black meanwhile and turns it off again once the mouse rests. A click, a key, a touch or the power button uncovers it. The cover may hide an always-on display.
+- **Screen off**: Android wakes the phone as soon as the mouse moves, and an app can't prevent that. The service covers the screen in black meanwhile and turns it off again once the mouse rests. A click, a key, a touch or the power button uncovers it. So does a ringing call or alarm. The cover may hide an always-on display.
 
 The service sees the key presses of attached keyboards while it is on. It doesn't store them or read the content of the screen, and sends them only to the connected device while trapped.
 
