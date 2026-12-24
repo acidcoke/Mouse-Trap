@@ -4,21 +4,6 @@ Date: Wed, 23 Dec 2026 18:55:24 +0000
 Subject: [PATCH] always capture the mouse in the accessibility service
 
 
-diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
-index 1cf9846..62a2bbf 100644
---- a/app/src/main/AndroidManifest.xml
-+++ b/app/src/main/AndroidManifest.xml
-@@ -26,6 +26,10 @@
-     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
-     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
-+    <!-- To show a ringing call or alarm. If Android refuses, the user can allow TURN_SCREEN_ON
-+         under "Special app access". -->
-+    <uses-permission android:name="android.permission.WAKE_LOCK" />
-+    <uses-permission android:name="android.permission.TURN_SCREEN_ON" />
- 
-     <application
-         android:name=".BtRemoteApplication"
 diff --git a/app/src/main/java/com/atharok/btremote/presentation/activities/MainActivity.kt b/app/src/main/java/com/atharok/btremote/presentation/activities/MainActivity.kt
 index c4617e3..79f5497 100644
 --- a/app/src/main/java/com/atharok/btremote/presentation/activities/MainActivity.kt
@@ -46,17 +31,16 @@ index c4617e3..79f5497 100644
 -    }
  }
 diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt b/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
-index bdb47a1..130e9e9 100644
+index bdb47a1..33acb24 100644
 --- a/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
 +++ b/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
-@@ -1,153 +1,556 @@
+@@ -1,153 +1,486 @@
  package com.atharok.btremote.presentation.services
  
  import android.accessibilityservice.AccessibilityService
 +import android.app.KeyguardManager
  import android.bluetooth.BluetoothProfile
 -import android.content.ComponentName
-+import android.app.Notification
 +import android.content.BroadcastReceiver
  import android.content.Context
 -import android.graphics.PixelFormat
@@ -69,7 +53,6 @@ index bdb47a1..130e9e9 100644
  import android.os.Handler
  import android.os.Looper
 -import android.provider.Settings
-+import android.os.PowerManager
 +import android.os.SystemClock
 +import android.view.Display
 +import android.view.InputDevice
@@ -89,8 +72,6 @@ index bdb47a1..130e9e9 100644
 +import com.atharok.btremote.presentation.services.mouseTrap.HostInput
 +import com.atharok.btremote.presentation.services.mouseTrap.MouseTrapController
 +import com.atharok.btremote.presentation.services.mouseTrap.PointerOverlay
-+import com.atharok.btremote.presentation.services.mouseTrap.RingDetector
-+import com.atharok.btremote.presentation.services.mouseTrap.ScreenCover
 +import com.atharok.btremote.presentation.services.mouseTrap.TouchGestures
 +import com.atharok.btremote.presentation.services.mouseTrap.TrapKeyDetector
  import com.atharok.btremote.ui.views.mouse.HidKeyCodes
@@ -116,18 +97,14 @@ index bdb47a1..130e9e9 100644
 +private const val FOCUS_CHANGE_MILLIS = 50L
 +private const val BACK_MILLIS = 400L
 +
-+/** After the screen turned on, how long to wait for the mouse to move, as proof that it did it. */
-+private const val WAKE_CHECK_MILLIS = 150L
-+
-+/** How long a mouse that woke the phone must rest before the screen turns off again. */
-+private const val MOUSE_REST_MILLIS = 500L
-+
-+/** Time for the screen to turn off; if it is still on then, it is uncovered. */
-+private const val SCREEN_OFF_MILLIS = 3_000L
++/**
++ * After the screen turned on, how long to wait for the mouse to move, and if it did, how long it
++ * must rest before the screen turns off again.
++ */
++private const val WAKE_CHECK_MILLIS = 500L
 +
 +/** Movement that counts as moving the mouse, not as the jolt of a click. */
-+private const val WAKE_MOVEMENT = 3f
-+private const val RING_SCREEN_ON_MILLIS = 10_000L
++private const val WAKE_MOVEMENT = 10f
 +
 +private const val POINTER_HIDE_MILLIS = 5_000L
 +private const val SCROLL_STEP_DP = 90
@@ -165,12 +142,13 @@ index bdb47a1..130e9e9 100644
 +    private lateinit var display: Display
 +    private lateinit var settingsStore: MouseTrapSettingsStore
 +    private lateinit var pointer: PointerOverlay
-+    private lateinit var ringDetector: RingDetector
 +    private var scope: CoroutineScope? = null
-+
-+    private val settings: MouseTrapSettings get() = settingsStore.settings.value
  
 -    private var trapView: TrapInputView? = null
++    private val settings: MouseTrapSettings get() = settingsStore.settings.value
+ 
+-    private val isHostConnected: Boolean
+-        get() = bluetoothRepository.getDeviceHidConnectionState().value.state == BluetoothProfile.STATE_CONNECTED
 +    private var isTrapped = false
 +    private var isHostConnected = false
 +    private var hasMouse = false
@@ -181,13 +159,7 @@ index bdb47a1..130e9e9 100644
 +    /** From the screen turning off until it is clear what woke the phone. */
 +    private var isWakeCheck = false
 +    private var wakeMovement = 0f
-+    private var assumeMouseUntil = 0L
-+    private var lockedByMouseUntil = 0L
-+    private var isMouseAssumed = false
-+    private var screenCover: ScreenCover? = null
- 
--    private val isHostConnected: Boolean
--        get() = bluetoothRepository.getDeviceHidConnectionState().value.state == BluetoothProfile.STATE_CONNECTED
++
 +    // ---- Lifecycle ----
  
      override fun onServiceConnected() {
@@ -202,8 +174,6 @@ index bdb47a1..130e9e9 100644
 +        display = getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY)
 +        settingsStore = MouseTrapSettingsStore.get(this)
 +        pointer = PointerOverlay(this, windowManager)
-+        // A call or an alarm must always be visible, whatever the mouse does.
-+        ringDetector = RingDetector(this, handler) { if (isWakeCheck) showRing() }.also { it.start() }
 +        screenSize().let { pointerX = it.x / 2f; pointerY = it.y / 2f }
 +
 +        isLocked = getSystemService(KeyguardManager::class.java).isKeyguardLocked
@@ -247,23 +217,17 @@ index bdb47a1..130e9e9 100644
 +        this.scope = null
 +        scope.cancel()
 +        MouseTrapController.detach(this)
-+        ringDetector.stop()
 +        inputManager.unregisterInputDeviceListener(inputDeviceListener)
 +        unregisterReceiver(screenReceiver)
 +        handler.removeCallbacksAndMessages(null)
 +        isTrapped = false
 +        isPaused = false
 +        isWakeCheck = false
-+        screenCover?.remove()
-+        screenCover = null
 +        hostInput.releaseAll()
 +        removeCapture()
 +    }
 +
-+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-+        val notification = event?.parcelableData as? Notification ?: return
-+        if (scope != null) ringDetector.onNotification(notification)
-+    }
++    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
 +
 +    override fun onInterrupt() {}
 +
@@ -396,7 +360,7 @@ index bdb47a1..130e9e9 100644
 +
 +        private fun update() {
 +            hasMouse = findMouse()
-+            if (!hasMouse && isWakeCheck) endWakeCheck() else refresh()
++            refresh()
 +        }
 +    }
 +
@@ -408,14 +372,17 @@ index bdb47a1..130e9e9 100644
 +                Intent.ACTION_SCREEN_OFF -> true
 +                Intent.ACTION_USER_PRESENT -> false
 +                else -> getSystemService(KeyguardManager::class.java).isKeyguardLocked
-             }
++            }
 +            if (isLocked) setTrapped(false)
 +            handler.removeCallbacks(wakeDecisionRunnable)
 +            when (intent.action) {
-+                Intent.ACTION_SCREEN_OFF -> startWakeCheck()
-+                Intent.ACTION_USER_PRESENT -> endWakeCheck()
-+                else -> if (isWakeCheck) onScreenOn()
-+            }
++                Intent.ACTION_SCREEN_OFF -> {
++                    wakeMovement = 0f
++                    isWakeCheck = hasMouse
++                }
++                Intent.ACTION_USER_PRESENT -> isWakeCheck = false
++                else -> if (isWakeCheck) scheduleWakeDecision()
+             }
 +            refresh()
          }
 +    }
@@ -423,9 +390,8 @@ index bdb47a1..130e9e9 100644
 +    // ---- Waking up ----
 +
 +    // Android turns the screen on as soon as the mouse moves, and no app can prevent that. Only a
-+    // click should wake the phone, so the screen is covered in black from the moment it turns off.
-+    // The cover goes when anything but a mere mouse movement woke the phone; after a movement the
-+    // screen turns off again, once the mouse rests.
++    // click should wake the phone, so if it was a mere movement the screen turns off again. That
++    // waits until the mouse rests, because moving on would wake the phone again at once.
  
 -        val params = WindowManager.LayoutParams(
 -            1, 1,
@@ -437,17 +403,23 @@ index bdb47a1..130e9e9 100644
 -            // Practically invisible. Not 0: Android then treats the window as invisible and it
 -            // can't take the focus, so the mouse wouldn't be captured.
 -            alpha = 0.01f
-+    private fun startWakeCheck() {
-+        // It started to ring while the screen was being turned off because of the mouse, or the
-+        // screen is back on already and this message is late. Must not cover the call or alarm.
-+        val isTurnedOffByUser = SystemClock.uptimeMillis() >= lockedByMouseUntil &&
-+                !getSystemService(PowerManager::class.java).isInteractive
-+        if (ringDetector.isRinging && !isTurnedOffByUser) return showRing()
-+        // During a check the mouse may have moved on, and woken the phone again, before this runs.
-+        if (!isWakeCheck) wakeMovement = 0f
-+        isWakeCheck = hasMouse
-+        if (isWakeCheck && screenCover == null) {
-+            screenCover = ScreenCover(this, windowManager, ::endWakeCheck).takeIf { it.show() }
++    private fun checkWake(event: MotionEvent) {
++        if (event.buttonState != 0) return endWakeCheck()
++        if (event.actionMasked == MotionEvent.ACTION_MOVE) wakeMovement += abs(event.x) + abs(event.y)
++        scheduleWakeDecision()
++    }
++
++    private fun scheduleWakeDecision() {
++        handler.removeCallbacks(wakeDecisionRunnable)
++        handler.postDelayed(wakeDecisionRunnable, WAKE_CHECK_MILLIS)
++    }
++
++    private val wakeDecisionRunnable = Runnable {
++        if (wakeMovement >= WAKE_MOVEMENT) {
++            wakeMovement = 0f
++            performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
++        } else {
++            endWakeCheck()
          }
 -        try {
 -            windowManager.addView(view, params)
@@ -455,77 +427,9 @@ index bdb47a1..130e9e9 100644
 -            return
 +    }
 +
-+    /** Uncovers the screen, and turns it back on if it went off because of the mouse. */
-+    private fun showRing() {
-+        lockedByMouseUntil = 0L
-+        endWakeCheck()
-+        @Suppress("DEPRECATION") // the only way for a service to turn the screen on
-+        val flags = PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
-+                PowerManager.ACQUIRE_CAUSES_WAKEUP or PowerManager.ON_AFTER_RELEASE
-+        getSystemService(PowerManager::class.java)
-+            .newWakeLock(flags, "MouseTrap:ring")
-+            .acquire(RING_SCREEN_ON_MILLIS)
-+    }
-+
-+    private fun onScreenOn() {
-+        if (ringDetector.isRinging) return endWakeCheck()
-+        // Woken right after going back to sleep: that was the rest of the same mouse movement, even
-+        // if the mouse stands still by now. Only assumed once, so the power button gets through.
-+        if (wakeMovement < WAKE_MOVEMENT && SystemClock.uptimeMillis() < assumeMouseUntil) {
-+            wakeMovement = WAKE_MOVEMENT
-+            isMouseAssumed = true
-         }
--        trapView = view
--        showTrapToast(this, trapped = true, settings = settingsStore.settings.value)
-+        assumeMouseUntil = 0L
-+        // The mouse may have moved already, before this message arrived.
-+        decideWakeIn(if (wakeMovement > 0f) MOUSE_REST_MILLIS else WAKE_CHECK_MILLIS)
-+    }
-+
-+    private fun checkWake(event: MotionEvent) {
-+        val isClick = event.buttonState != 0 || event.actionMasked == MotionEvent.ACTION_BUTTON_RELEASE
-+        if (isClick || ringDetector.isRinging) return endWakeCheck()
-+        if (event.actionMasked == MotionEvent.ACTION_MOVE) wakeMovement += abs(event.x) + abs(event.y)
-+        decideWakeIn(MOUSE_REST_MILLIS)
-     }
- 
--    private fun release(showMessage: Boolean) {
--        val view = trapView ?: return
--        trapView = null
--        view.release()
--        try {
--            windowManager.removeView(view)
--        } catch (_: Exception) {
-+    private fun decideWakeIn(millis: Long) {
-+        handler.removeCallbacks(wakeDecisionRunnable)
-+        handler.postDelayed(wakeDecisionRunnable, millis)
-+    }
-+
-+    private val wakeDecisionRunnable = Runnable {
-+        // Still off: decided once the screen turns on.
-+        if (!getSystemService(PowerManager::class.java).isInteractive) return@Runnable
-+        val isMovedByMouse = wakeMovement >= WAKE_MOVEMENT
-+        wakeMovement = 0f
-+        if (isMovedByMouse && !ringDetector.isRinging && performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)) {
-+            lockedByMouseUntil = SystemClock.uptimeMillis() + SCREEN_OFF_MILLIS
-+            assumeMouseUntil = if (isMouseAssumed) 0L else SystemClock.uptimeMillis() + SCREEN_OFF_MILLIS
-+            isMouseAssumed = false
-+            decideWakeIn(SCREEN_OFF_MILLIS) // cancelled when the screen turns off
-+        } else {
-+            endWakeCheck()
-         }
--        if (showMessage) showTrapToast(this, trapped = false, settings = settingsStore.settings.value)
-     }
- 
--    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
 +    private fun endWakeCheck() {
 +        handler.removeCallbacks(wakeDecisionRunnable)
 +        isWakeCheck = false
-+        assumeMouseUntil = 0L
-+        isMouseAssumed = false
-+        screenCover?.remove()
-+        screenCover = null
-+        removeCapture() // starts over with a new window, in case Android dropped the old one
 +        refresh()
 +    }
 +
@@ -533,14 +437,9 @@ index bdb47a1..130e9e9 100644
 +        @Suppress("DEPRECATION")
 +        display.getRealSize(it)
 +    }
- 
--    override fun onInterrupt() {}
++
 +    // ---- Keyboard ----
- 
--    override fun onDestroy() {
--        release(showMessage = false)
--        scope.cancel()
--        super.onDestroy()
++
 +    /** Keys whose press went to the host; their release must not reach the phone either. */
 +    private val consumedKeys = HashSet<Int>()
 +
@@ -554,21 +453,22 @@ index bdb47a1..130e9e9 100644
 +            sendKeyToHost(event, keyId, isTrapKey)
 +        } else {
 +            if (event.action == KeyEvent.ACTION_DOWN) false else consumedKeys.remove(keyId)
-+        }
+         }
+-        trapView = view
+-        showTrapToast(this, trapped = true, settings = settingsStore.settings.value)
 +        // While not trapped the keys are for the app below, which needs the focus to get them.
 +        if (!isTrapped && !consumed && !toggle && HidKeyCodes.isSendable(keyId)) letAppBelowReceiveKeys()
 +        if (toggle && !isLocked) setTrapped(!isTrapped)
 +        return consumed
      }
  
--    companion object {
--        fun isEnabled(context: Context): Boolean {
--            val enabled = Settings.Secure.getString(
--                context.contentResolver,
--                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
--            ) ?: return false
--            val component = ComponentName(context, MouseTrapAccessibilityService::class.java)
--            return enabled.split(':').any { ComponentName.unflattenFromString(it) == component }
+-    private fun release(showMessage: Boolean) {
+-        val view = trapView ?: return
+-        trapView = null
+-        view.release()
+-        try {
+-            windowManager.removeView(view)
+-        } catch (_: Exception) {
 +    private fun sendKeyToHost(event: KeyEvent, physicalKeyId: Int, isTrapKey: Boolean): Boolean {
 +        // Released on the phone if it was pressed there.
 +        if (event.action == KeyEvent.ACTION_UP && !consumedKeys.remove(physicalKeyId)) return false
@@ -583,23 +483,30 @@ index bdb47a1..130e9e9 100644
 +            val keyId = settings.keyRemaps[physicalKeyId] ?: physicalKeyId // 0 = disabled
 +            hostInput.key(keyId, isDown = event.action == KeyEvent.ACTION_DOWN)
          }
+-        if (showMessage) showTrapToast(this, trapped = false, settings = settingsStore.settings.value)
 +        return true
-+    }
-+
+     }
+ 
+-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
 +    private fun letAppBelowReceiveKeys() {
 +        val wasCapturing = captureOverlay != null
 +        pause(TYPING_MILLIS)
 +        // Android delivers the key when this returns; without the wait the first one could be lost.
 +        if (wasCapturing) SystemClock.sleep(FOCUS_CHANGE_MILLIS)
 +    }
-+
+ 
+-    override fun onInterrupt() {}
 +    /** "Back" went to the capturing window: step aside and repeat it for the app below. */
 +    private fun onBack() {
 +        if (isPaused) return
 +        pause(BACK_MILLIS)
 +        handler.postDelayed({ performGlobalAction(GLOBAL_ACTION_BACK) }, FOCUS_CHANGE_MILLIS)
-     }
-+
++    }
+ 
+-    override fun onDestroy() {
+-        release(showMessage = false)
+-        scope.cancel()
+-        super.onDestroy()
 +    // ---- Mouse ----
 +
 +    private var buttonState = 0
@@ -647,8 +554,16 @@ index bdb47a1..130e9e9 100644
 +            dy * settings.mouseSpeed,
 +            if (settings.invertWheel) -wheel else wheel
 +        )
-+    }
-+
+     }
+ 
+-    companion object {
+-        fun isEnabled(context: Context): Boolean {
+-            val enabled = Settings.Secure.getString(
+-                context.contentResolver,
+-                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+-            ) ?: return false
+-            val component = ComponentName(context, MouseTrapAccessibilityService::class.java)
+-            return enabled.split(':').any { ComponentName.unflattenFromString(it) == component }
 +    // ---- The phone's own pointer ----
 +
 +    private var pointerX = 0f
@@ -678,8 +593,8 @@ index bdb47a1..130e9e9 100644
 +        if (wheel != 0f) {
 +            val distance = wheel * SCROLL_STEP_DP * resources.displayMetrics.density
 +            touchGestures.scroll(position, distance.toInt(), screen.y)
-+        }
-+    }
+         }
+     }
 +
 +    /** Lifts everything the mouse holds down, on the side it currently controls. */
 +    private fun releaseButtons() {
@@ -782,10 +697,10 @@ index 0000000..f2f68ff
 +}
 diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/MouseOverlays.kt b/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/MouseOverlays.kt
 new file mode 100644
-index 0000000..7654e4f
+index 0000000..49d17c5
 --- /dev/null
 +++ b/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/MouseOverlays.kt
-@@ -0,0 +1,253 @@
+@@ -0,0 +1,219 @@
 +package com.atharok.btremote.presentation.services.mouseTrap
 +
 +import android.annotation.SuppressLint
@@ -928,40 +843,6 @@ index 0000000..7654e4f
 +    }
 +}
 +
-+/**
-+ * Black cover over the whole screen, lock screen included, at the lowest brightness. It makes a
-+ * phone woken by a mere mouse movement still look switched off. Touching it runs [onTouch].
-+ */
-+@SuppressLint("ViewConstructor", "ClickableViewAccessibility")
-+internal class ScreenCover(
-+    context: Context,
-+    private val windowManager: WindowManager,
-+    private val onTouch: () -> Unit
-+) : View(context) {
-+
-+    init {
-+        setBackgroundColor(Color.BLACK)
-+    }
-+
-+    fun show(): Boolean {
-+        val params = overlayParams(
-+            WindowManager.LayoutParams.MATCH_PARENT,
-+            WindowManager.LayoutParams.MATCH_PARENT,
-+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-+        ).apply {
-+            screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_OFF
-+        }
-+        return windowManager.addOverlay(this, params)
-+    }
-+
-+    fun remove() = windowManager.removeViewImmediate(this)
-+
-+    override fun onTouchEvent(event: MotionEvent): Boolean {
-+        if (event.actionMasked == MotionEvent.ACTION_DOWN) onTouch()
-+        return true
-+    }
-+}
-+
 +private const val POINTER_SIZE_DP = 40
 +private const val RING_RADIUS_DP = 17f
 +private const val PRESSED_RING_RADIUS_DP = 13f
@@ -1080,127 +961,6 @@ index 0000000..176d920
 +        if (this.service !== service) return
 +        this.service = null
 +        _isServiceRunning.value = false
-+    }
-+}
-diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/RingDetector.kt b/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/RingDetector.kt
-new file mode 100644
-index 0000000..d30750b
---- /dev/null
-+++ b/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/RingDetector.kt
-@@ -0,0 +1,115 @@
-+package com.atharok.btremote.presentation.services.mouseTrap
-+
-+import android.app.AlarmManager
-+import android.app.Notification
-+import android.content.BroadcastReceiver
-+import android.content.Context
-+import android.content.Intent
-+import android.content.IntentFilter
-+import android.media.AudioAttributes
-+import android.media.AudioManager
-+import android.media.AudioPlaybackConfiguration
-+import android.os.Build
-+import android.os.Handler
-+import android.os.SystemClock
-+
-+/** How long a call or an alarm counts as ringing when no sound tells its end. */
-+private const val SILENT_RING_MILLIS = 30_000L
-+
-+/**
-+ * Tells whether a call or an alarm is ringing, without needing any permission.
-+ *
-+ * Sound isn't enough, as the phone may be muted. So the notification that opens the call or alarm
-+ * screen counts too, and the time of the next alarm.
-+ */
-+internal class RingDetector(
-+    private val context: Context,
-+    private val handler: Handler,
-+    private val onRing: () -> Unit
-+) {
-+    private val audioManager = context.getSystemService(AudioManager::class.java)
-+    private val alarmManager = context.getSystemService(AlarmManager::class.java)
-+
-+    val isRinging: Boolean
-+        get() = isSilentRing || isAlarmTime(nextAlarmTime) || isSoundRinging
-+
-+    private var silentRingUntil = 0L
-+    private val isSilentRing get() = SystemClock.elapsedRealtime() < silentRingUntil
-+
-+    private val isSoundRinging: Boolean
-+        get() = audioManager.mode == AudioManager.MODE_RINGTONE ||
-+                isRingSound(audioManager.activePlaybackConfigurations)
-+
-+    private fun isRingSound(playing: List<AudioPlaybackConfiguration>) = playing.any {
-+        it.audioAttributes.usage == AudioAttributes.USAGE_ALARM ||
-+                it.audioAttributes.usage == AudioAttributes.USAGE_NOTIFICATION_RINGTONE
-+    }
-+
-+    // Only the start is reported, so the user can turn the screen off again while it rings.
-+
-+    private var wasSoundRinging = false
-+
-+    private fun onSoundChanged() {
-+        val isStart = isSoundRinging && !wasSoundRinging
-+        wasSoundRinging = isSoundRinging
-+        if (isStart && !isSilentRing) onRing()
-+    }
-+
-+    private fun onSilentRing() {
-+        val isStart = !isSilentRing && !isSoundRinging
-+        silentRingUntil = SystemClock.elapsedRealtime() + SILENT_RING_MILLIS
-+        if (isStart) onRing()
-+    }
-+
-+    fun onNotification(notification: Notification) {
-+        val isCallOrAlarm = notification.category == Notification.CATEGORY_CALL ||
-+                notification.category == Notification.CATEGORY_ALARM
-+        // Without a full screen it is only a note, e.g. about an upcoming alarm.
-+        if (isCallOrAlarm && notification.fullScreenIntent != null) onSilentRing()
-+    }
-+
-+    private var nextAlarmTime: Long? = null
-+
-+    private fun isAlarmTime(time: Long?) =
-+        time != null && System.currentTimeMillis() - time in 0 until SILENT_RING_MILLIS
-+
-+    private val nextAlarmReceiver = object : BroadcastReceiver() {
-+        // Also sent when an alarm goes off, as the next one is a different one then.
-+        override fun onReceive(context: Context, intent: Intent) {
-+            val lastAlarmTime = nextAlarmTime
-+            nextAlarmTime = alarmManager.nextAlarmClock?.triggerTime
-+            if (nextAlarmTime != lastAlarmTime && isAlarmTime(lastAlarmTime)) onSilentRing()
-+        }
-+    }
-+
-+    private val playbackCallback = object : AudioManager.AudioPlaybackCallback() {
-+        override fun onPlaybackConfigChanged(configs: List<AudioPlaybackConfiguration>) {
-+            onSoundChanged()
-+        }
-+    }
-+
-+    // Any, because the type only exists since Android 12.
-+    private var modeListener: Any? = null
-+
-+    fun start() {
-+        nextAlarmTime = alarmManager.nextAlarmClock?.triggerTime
-+        context.registerReceiver(nextAlarmReceiver, IntentFilter(AlarmManager.ACTION_NEXT_ALARM_CLOCK_CHANGED))
-+        audioManager.registerAudioPlaybackCallback(playbackCallback, handler)
-+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-+            val listener = AudioManager.OnModeChangedListener {
-+                onSoundChanged()
-+            }
-+            audioManager.addOnModeChangedListener(context.mainExecutor, listener)
-+            modeListener = listener
-+        }
-+    }
-+
-+    fun stop() {
-+        context.unregisterReceiver(nextAlarmReceiver)
-+        audioManager.unregisterAudioPlaybackCallback(playbackCallback)
-+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-+            (modeListener as? AudioManager.OnModeChangedListener)?.let(audioManager::removeOnModeChangedListener)
-+        }
-+        modeListener = null
 +    }
 +}
 diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/TouchGestures.kt b/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/TouchGestures.kt
@@ -2023,7 +1783,7 @@ index 45f298d..b01f669 100644
          @Volatile
          private var instance: MouseTrapSettingsStore? = null
 diff --git a/app/src/main/res/values-de/strings.xml b/app/src/main/res/values-de/strings.xml
-index acc9fc5..1e6d4c1 100644
+index acc9fc5..bf08b72 100644
 --- a/app/src/main/res/values-de/strings.xml
 +++ b/app/src/main/res/values-de/strings.xml
 @@ -248,11 +248,12 @@
@@ -2042,11 +1802,11 @@ index acc9fc5..1e6d4c1 100644
 +    <string name="mouse_trap_phone_pointer_description">Linksklick tippt, Rechtsklick drückt lange, das Mausrad wischt, die mittlere Taste geht zum Startbildschirm. Schalte das aus, wenn du auf dem Handy die Bildschirmtastatur brauchst, solange eine Maus angeschlossen ist.</string>
 +    <string name="mouse_trap_service_off">Schalte zuerst „Mouse Trap“ in den Bedienungshilfen ein.</string>
 +    <string name="mouse_trap_open_accessibility">Bedienungshilfen öffnen</string>
-+    <string name="mouse_trap_accessibility_description">Fängt Maus und Tastatur, die am Handy angeschlossen sind, und schickt ihre Eingaben an das verbundene Bluetooth-Gerät. Auf dem Handy zeigt der Dienst einen eigenen Mauszeiger und macht aus Klicks Berührungen.\n\nSolange der Dienst an ist, sieht er alle Tastendrücke angeschlossener Tastaturen. Er speichert sie nicht und schickt sie nur an das verbundene Gerät, solange die Tastatur gefangen ist. Bildschirminhalte liest er nicht. Bei neuen Benachrichtigungen prüft er nur, ob es ein Anruf oder Wecker ist, damit das Handy ihn anzeigen kann.</string>
++    <string name="mouse_trap_accessibility_description">Fängt Maus und Tastatur, die am Handy angeschlossen sind, und schickt ihre Eingaben an das verbundene Bluetooth-Gerät. Auf dem Handy zeigt der Dienst einen eigenen Mauszeiger und macht aus Klicks Berührungen.\n\nSolange der Dienst an ist, sieht er alle Tastendrücke angeschlossener Tastaturen. Er speichert sie nicht und schickt sie nur an das verbundene Gerät, solange die Tastatur gefangen ist. Bildschirminhalte liest er nicht.</string>
 +    <string name="mouse_trap_accessibility_label">Mouse Trap</string>
  </resources>
 diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
-index cc3c37c..5842e9b 100644
+index cc3c37c..676c260 100644
 --- a/app/src/main/res/values/strings.xml
 +++ b/app/src/main/res/values/strings.xml
 @@ -357,11 +357,12 @@
@@ -2065,19 +1825,18 @@ index cc3c37c..5842e9b 100644
 +    <string name="mouse_trap_phone_pointer_description">Left click taps, right click presses and holds, the wheel swipes, the middle button goes to the home screen. Turn this off if you need the on-screen keyboard while a mouse is attached.</string>
 +    <string name="mouse_trap_service_off">Turn on \"Mouse Trap\" in the accessibility settings first.</string>
 +    <string name="mouse_trap_open_accessibility">Open accessibility settings</string>
-+    <string name="mouse_trap_accessibility_description">Captures the mouse and keyboard attached to the phone and sends their input to the connected Bluetooth device. On the phone, the service shows its own mouse pointer and turns clicks into touches.\n\nWhile it is on, the service sees all key presses of attached keyboards. It does not store them, and only sends them to the connected device while the keyboard is trapped. It does not read the content of the screen. New notifications are only checked for being a call or an alarm, so the phone can show it.</string>
++    <string name="mouse_trap_accessibility_description">Captures the mouse and keyboard attached to the phone and sends their input to the connected Bluetooth device. On the phone, the service shows its own mouse pointer and turns clicks into touches.\n\nWhile it is on, the service sees all key presses of attached keyboards. It does not store them, and only sends them to the connected device while the keyboard is trapped. It does not read the content of the screen.</string>
 +    <string name="mouse_trap_accessibility_label">Mouse Trap</string>
  </resources>
 diff --git a/app/src/main/res/xml/mouse_trap_accessibility_service.xml b/app/src/main/res/xml/mouse_trap_accessibility_service.xml
-index 09386c5..6e96686 100644
+index 09386c5..d29a4d6 100644
 --- a/app/src/main/res/xml/mouse_trap_accessibility_service.xml
 +++ b/app/src/main/res/xml/mouse_trap_accessibility_service.xml
-@@ -1,8 +1,11 @@
+@@ -1,8 +1,10 @@
  <?xml version="1.0" encoding="utf-8"?>
-+<!-- Keys, gestures and new notifications, to notice calls and alarms. The content of the screen is never read. -->
++<!-- Only keys and gestures: the service neither listens to events of other apps nor reads their content. -->
  <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
 -    android:accessibilityEventTypes="typeWindowStateChanged"
-+    android:accessibilityEventTypes="typeNotificationStateChanged"
      android:accessibilityFeedbackType="feedbackGeneric"
      android:accessibilityFlags="flagRequestFilterKeyEvents"
 +    android:canPerformGestures="true"
