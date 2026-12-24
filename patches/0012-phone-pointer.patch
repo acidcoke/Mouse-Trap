@@ -46,16 +46,17 @@ index c4617e3..79f5497 100644
 -    }
  }
 diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt b/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
-index bdb47a1..9ab63ad 100644
+index bdb47a1..130e9e9 100644
 --- a/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
 +++ b/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
-@@ -1,153 +1,552 @@
+@@ -1,153 +1,556 @@
  package com.atharok.btremote.presentation.services
  
  import android.accessibilityservice.AccessibilityService
 +import android.app.KeyguardManager
  import android.bluetooth.BluetoothProfile
 -import android.content.ComponentName
++import android.app.Notification
 +import android.content.BroadcastReceiver
  import android.content.Context
 -import android.graphics.PixelFormat
@@ -259,7 +260,10 @@ index bdb47a1..9ab63ad 100644
 +        removeCapture()
 +    }
 +
-+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
++    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
++        val notification = event?.parcelableData as? Notification ?: return
++        if (scope != null) ringDetector.onNotification(notification)
++    }
 +
 +    override fun onInterrupt() {}
 +
@@ -404,19 +408,24 @@ index bdb47a1..9ab63ad 100644
 +                Intent.ACTION_SCREEN_OFF -> true
 +                Intent.ACTION_USER_PRESENT -> false
 +                else -> getSystemService(KeyguardManager::class.java).isKeyguardLocked
-+            }
+             }
 +            if (isLocked) setTrapped(false)
 +            handler.removeCallbacks(wakeDecisionRunnable)
 +            when (intent.action) {
 +                Intent.ACTION_SCREEN_OFF -> startWakeCheck()
 +                Intent.ACTION_USER_PRESENT -> endWakeCheck()
 +                else -> if (isWakeCheck) onScreenOn()
-             }
++            }
 +            refresh()
          }
 +    }
 +
 +    // ---- Waking up ----
++
++    // Android turns the screen on as soon as the mouse moves, and no app can prevent that. Only a
++    // click should wake the phone, so the screen is covered in black from the moment it turns off.
++    // The cover goes when anything but a mere mouse movement woke the phone; after a movement the
++    // screen turns off again, once the mouse rests.
  
 -        val params = WindowManager.LayoutParams(
 -            1, 1,
@@ -428,11 +437,6 @@ index bdb47a1..9ab63ad 100644
 -            // Practically invisible. Not 0: Android then treats the window as invisible and it
 -            // can't take the focus, so the mouse wouldn't be captured.
 -            alpha = 0.01f
-+    // Android turns the screen on as soon as the mouse moves, and no app can prevent that. Only a
-+    // click should wake the phone, so the screen is covered in black from the moment it turns off.
-+    // The cover goes when anything but a mere mouse movement woke the phone; after a movement the
-+    // screen turns off again, once the mouse rests.
-+
 +    private fun startWakeCheck() {
 +        // It started to ring while the screen was being turned off because of the mouse, or the
 +        // screen is back on already and this message is late. Must not cover the call or alarm.
@@ -524,19 +528,19 @@ index bdb47a1..9ab63ad 100644
 +        removeCapture() // starts over with a new window, in case Android dropped the old one
 +        refresh()
 +    }
- 
--    override fun onInterrupt() {}
++
 +    private fun screenSize() = Point().also {
 +        @Suppress("DEPRECATION")
 +        display.getRealSize(it)
 +    }
  
+-    override fun onInterrupt() {}
++    // ---- Keyboard ----
+ 
 -    override fun onDestroy() {
 -        release(showMessage = false)
 -        scope.cancel()
 -        super.onDestroy()
-+    // ---- Keyboard ----
-+
 +    /** Keys whose press went to the host; their release must not reach the phone either. */
 +    private val consumedKeys = HashSet<Int>()
 +
@@ -1080,29 +1084,49 @@ index 0000000..176d920
 +}
 diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/RingDetector.kt b/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/RingDetector.kt
 new file mode 100644
-index 0000000..429a957
+index 0000000..d30750b
 --- /dev/null
 +++ b/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/RingDetector.kt
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,115 @@
 +package com.atharok.btremote.presentation.services.mouseTrap
 +
++import android.app.AlarmManager
++import android.app.Notification
++import android.content.BroadcastReceiver
 +import android.content.Context
++import android.content.Intent
++import android.content.IntentFilter
 +import android.media.AudioAttributes
 +import android.media.AudioManager
 +import android.media.AudioPlaybackConfiguration
 +import android.os.Build
 +import android.os.Handler
++import android.os.SystemClock
 +
-+/** Tells whether a call or an alarm is ringing, without needing any permission. */
++/** How long a call or an alarm counts as ringing when no sound tells its end. */
++private const val SILENT_RING_MILLIS = 30_000L
++
++/**
++ * Tells whether a call or an alarm is ringing, without needing any permission.
++ *
++ * Sound isn't enough, as the phone may be muted. So the notification that opens the call or alarm
++ * screen counts too, and the time of the next alarm.
++ */
 +internal class RingDetector(
 +    private val context: Context,
 +    private val handler: Handler,
 +    private val onRing: () -> Unit
 +) {
 +    private val audioManager = context.getSystemService(AudioManager::class.java)
++    private val alarmManager = context.getSystemService(AlarmManager::class.java)
 +
-+    /** A phone call also counts while the phone is muted; an alarm only with sound. */
 +    val isRinging: Boolean
++        get() = isSilentRing || isAlarmTime(nextAlarmTime) || isSoundRinging
++
++    private var silentRingUntil = 0L
++    private val isSilentRing get() = SystemClock.elapsedRealtime() < silentRingUntil
++
++    private val isSoundRinging: Boolean
 +        get() = audioManager.mode == AudioManager.MODE_RINGTONE ||
 +                isRingSound(audioManager.activePlaybackConfigurations)
 +
@@ -1111,18 +1135,46 @@ index 0000000..429a957
 +                it.audioAttributes.usage == AudioAttributes.USAGE_NOTIFICATION_RINGTONE
 +    }
 +
-+    private var wasRinging = false
++    // Only the start is reported, so the user can turn the screen off again while it rings.
 +
-+    /** Only reports the start, so the user can turn the screen off again while it rings. */
-+    private fun update() {
-+        val isRinging = isRinging
-+        if (isRinging && !wasRinging) onRing()
-+        wasRinging = isRinging
++    private var wasSoundRinging = false
++
++    private fun onSoundChanged() {
++        val isStart = isSoundRinging && !wasSoundRinging
++        wasSoundRinging = isSoundRinging
++        if (isStart && !isSilentRing) onRing()
++    }
++
++    private fun onSilentRing() {
++        val isStart = !isSilentRing && !isSoundRinging
++        silentRingUntil = SystemClock.elapsedRealtime() + SILENT_RING_MILLIS
++        if (isStart) onRing()
++    }
++
++    fun onNotification(notification: Notification) {
++        val isCallOrAlarm = notification.category == Notification.CATEGORY_CALL ||
++                notification.category == Notification.CATEGORY_ALARM
++        // Without a full screen it is only a note, e.g. about an upcoming alarm.
++        if (isCallOrAlarm && notification.fullScreenIntent != null) onSilentRing()
++    }
++
++    private var nextAlarmTime: Long? = null
++
++    private fun isAlarmTime(time: Long?) =
++        time != null && System.currentTimeMillis() - time in 0 until SILENT_RING_MILLIS
++
++    private val nextAlarmReceiver = object : BroadcastReceiver() {
++        // Also sent when an alarm goes off, as the next one is a different one then.
++        override fun onReceive(context: Context, intent: Intent) {
++            val lastAlarmTime = nextAlarmTime
++            nextAlarmTime = alarmManager.nextAlarmClock?.triggerTime
++            if (nextAlarmTime != lastAlarmTime && isAlarmTime(lastAlarmTime)) onSilentRing()
++        }
 +    }
 +
 +    private val playbackCallback = object : AudioManager.AudioPlaybackCallback() {
 +        override fun onPlaybackConfigChanged(configs: List<AudioPlaybackConfiguration>) {
-+            update()
++            onSoundChanged()
 +        }
 +    }
 +
@@ -1130,10 +1182,12 @@ index 0000000..429a957
 +    private var modeListener: Any? = null
 +
 +    fun start() {
++        nextAlarmTime = alarmManager.nextAlarmClock?.triggerTime
++        context.registerReceiver(nextAlarmReceiver, IntentFilter(AlarmManager.ACTION_NEXT_ALARM_CLOCK_CHANGED))
 +        audioManager.registerAudioPlaybackCallback(playbackCallback, handler)
 +        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
 +            val listener = AudioManager.OnModeChangedListener {
-+                update()
++                onSoundChanged()
 +            }
 +            audioManager.addOnModeChangedListener(context.mainExecutor, listener)
 +            modeListener = listener
@@ -1141,6 +1195,7 @@ index 0000000..429a957
 +    }
 +
 +    fun stop() {
++        context.unregisterReceiver(nextAlarmReceiver)
 +        audioManager.unregisterAudioPlaybackCallback(playbackCallback)
 +        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
 +            (modeListener as? AudioManager.OnModeChangedListener)?.let(audioManager::removeOnModeChangedListener)
@@ -1968,7 +2023,7 @@ index 45f298d..b01f669 100644
          @Volatile
          private var instance: MouseTrapSettingsStore? = null
 diff --git a/app/src/main/res/values-de/strings.xml b/app/src/main/res/values-de/strings.xml
-index acc9fc5..bf08b72 100644
+index acc9fc5..1e6d4c1 100644
 --- a/app/src/main/res/values-de/strings.xml
 +++ b/app/src/main/res/values-de/strings.xml
 @@ -248,11 +248,12 @@
@@ -1987,11 +2042,11 @@ index acc9fc5..bf08b72 100644
 +    <string name="mouse_trap_phone_pointer_description">Linksklick tippt, Rechtsklick drückt lange, das Mausrad wischt, die mittlere Taste geht zum Startbildschirm. Schalte das aus, wenn du auf dem Handy die Bildschirmtastatur brauchst, solange eine Maus angeschlossen ist.</string>
 +    <string name="mouse_trap_service_off">Schalte zuerst „Mouse Trap“ in den Bedienungshilfen ein.</string>
 +    <string name="mouse_trap_open_accessibility">Bedienungshilfen öffnen</string>
-+    <string name="mouse_trap_accessibility_description">Fängt Maus und Tastatur, die am Handy angeschlossen sind, und schickt ihre Eingaben an das verbundene Bluetooth-Gerät. Auf dem Handy zeigt der Dienst einen eigenen Mauszeiger und macht aus Klicks Berührungen.\n\nSolange der Dienst an ist, sieht er alle Tastendrücke angeschlossener Tastaturen. Er speichert sie nicht und schickt sie nur an das verbundene Gerät, solange die Tastatur gefangen ist. Bildschirminhalte liest er nicht.</string>
++    <string name="mouse_trap_accessibility_description">Fängt Maus und Tastatur, die am Handy angeschlossen sind, und schickt ihre Eingaben an das verbundene Bluetooth-Gerät. Auf dem Handy zeigt der Dienst einen eigenen Mauszeiger und macht aus Klicks Berührungen.\n\nSolange der Dienst an ist, sieht er alle Tastendrücke angeschlossener Tastaturen. Er speichert sie nicht und schickt sie nur an das verbundene Gerät, solange die Tastatur gefangen ist. Bildschirminhalte liest er nicht. Bei neuen Benachrichtigungen prüft er nur, ob es ein Anruf oder Wecker ist, damit das Handy ihn anzeigen kann.</string>
 +    <string name="mouse_trap_accessibility_label">Mouse Trap</string>
  </resources>
 diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
-index cc3c37c..676c260 100644
+index cc3c37c..5842e9b 100644
 --- a/app/src/main/res/values/strings.xml
 +++ b/app/src/main/res/values/strings.xml
 @@ -357,11 +357,12 @@
@@ -2010,18 +2065,19 @@ index cc3c37c..676c260 100644
 +    <string name="mouse_trap_phone_pointer_description">Left click taps, right click presses and holds, the wheel swipes, the middle button goes to the home screen. Turn this off if you need the on-screen keyboard while a mouse is attached.</string>
 +    <string name="mouse_trap_service_off">Turn on \"Mouse Trap\" in the accessibility settings first.</string>
 +    <string name="mouse_trap_open_accessibility">Open accessibility settings</string>
-+    <string name="mouse_trap_accessibility_description">Captures the mouse and keyboard attached to the phone and sends their input to the connected Bluetooth device. On the phone, the service shows its own mouse pointer and turns clicks into touches.\n\nWhile it is on, the service sees all key presses of attached keyboards. It does not store them, and only sends them to the connected device while the keyboard is trapped. It does not read the content of the screen.</string>
++    <string name="mouse_trap_accessibility_description">Captures the mouse and keyboard attached to the phone and sends their input to the connected Bluetooth device. On the phone, the service shows its own mouse pointer and turns clicks into touches.\n\nWhile it is on, the service sees all key presses of attached keyboards. It does not store them, and only sends them to the connected device while the keyboard is trapped. It does not read the content of the screen. New notifications are only checked for being a call or an alarm, so the phone can show it.</string>
 +    <string name="mouse_trap_accessibility_label">Mouse Trap</string>
  </resources>
 diff --git a/app/src/main/res/xml/mouse_trap_accessibility_service.xml b/app/src/main/res/xml/mouse_trap_accessibility_service.xml
-index 09386c5..d29a4d6 100644
+index 09386c5..6e96686 100644
 --- a/app/src/main/res/xml/mouse_trap_accessibility_service.xml
 +++ b/app/src/main/res/xml/mouse_trap_accessibility_service.xml
-@@ -1,8 +1,10 @@
+@@ -1,8 +1,11 @@
  <?xml version="1.0" encoding="utf-8"?>
-+<!-- Only keys and gestures: the service neither listens to events of other apps nor reads their content. -->
++<!-- Keys, gestures and new notifications, to notice calls and alarms. The content of the screen is never read. -->
  <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
 -    android:accessibilityEventTypes="typeWindowStateChanged"
++    android:accessibilityEventTypes="typeNotificationStateChanged"
      android:accessibilityFeedbackType="feedbackGeneric"
      android:accessibilityFlags="flagRequestFilterKeyEvents"
 +    android:canPerformGestures="true"
