@@ -31,10 +31,10 @@ index c4617e3..79f5497 100644
 -    }
  }
 diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt b/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
-index bdb47a1..33acb24 100644
+index bdb47a1..f5d6e56 100644
 --- a/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
 +++ b/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
-@@ -1,153 +1,486 @@
+@@ -1,27 +1,38 @@
  package com.atharok.btremote.presentation.services
  
  import android.accessibilityservice.AccessibilityService
@@ -85,11 +85,10 @@ index bdb47a1..33acb24 100644
  import kotlinx.coroutines.CoroutineScope
  import kotlinx.coroutines.Dispatchers
  import kotlinx.coroutines.SupervisorJob
- import kotlinx.coroutines.cancel
+@@ -29,125 +40,387 @@ import kotlinx.coroutines.cancel
  import kotlinx.coroutines.launch
  import org.koin.android.ext.android.inject
-+import kotlin.math.abs
-+
+ 
 +/** How long the app below keeps the focus after the last key typed on the phone. */
 +private const val TYPING_MILLIS = 2_000L
 +
@@ -97,18 +96,9 @@ index bdb47a1..33acb24 100644
 +private const val FOCUS_CHANGE_MILLIS = 50L
 +private const val BACK_MILLIS = 400L
 +
-+/**
-+ * After the screen turned on, how long to wait for the mouse to move, and if it did, how long it
-+ * must rest before the screen turns off again.
-+ */
-+private const val WAKE_CHECK_MILLIS = 500L
-+
-+/** Movement that counts as moving the mouse, not as the jolt of a click. */
-+private const val WAKE_MOVEMENT = 10f
-+
 +private const val POINTER_HIDE_MILLIS = 5_000L
 +private const val SCROLL_STEP_DP = 90
- 
++
  /**
 - * Mouse trap everywhere in the system: while a host is connected, a lone press of the trap key in
 - * any app traps the mouse and keyboard attached to the phone. An invisible overlay window takes
@@ -156,9 +146,6 @@ index bdb47a1..33acb24 100644
 +    /** The capture is paused so that the app below gets the focus (typing, back). */
 +    private var isPaused = false
 +    private var captureOverlay: CaptureOverlay? = null
-+    /** From the screen turning off until it is clear what woke the phone. */
-+    private var isWakeCheck = false
-+    private var wakeMovement = 0f
 +
 +    // ---- Lifecycle ----
  
@@ -222,7 +209,6 @@ index bdb47a1..33acb24 100644
 +        handler.removeCallbacksAndMessages(null)
 +        isTrapped = false
 +        isPaused = false
-+        isWakeCheck = false
 +        hostInput.releaseAll()
 +        removeCapture()
 +    }
@@ -264,8 +250,8 @@ index bdb47a1..33acb24 100644
 +    /** Adds or removes the capturing window to match the current state. */
 +    fun refresh() {
 +        if (scope == null) return
-+        val shouldCapture = hasMouse && (isWakeCheck ||
-+                !isLocked && !isPaused && !MouseTrapController.isSuspended && (isTrapped || settings.phonePointer))
++        val shouldCapture = hasMouse && !isLocked && !isPaused && !MouseTrapController.isSuspended &&
++                (isTrapped || settings.phonePointer)
 +        if (!shouldCapture) {
 +            removeCapture()
 +        } else if (captureOverlay == null) {
@@ -292,6 +278,7 @@ index bdb47a1..33acb24 100644
 -                // Another window took the focus (notifications, a dialog...): Android drops the
 -                // capture, so let go of the keyboard too.
 -                handler.post { release(showMessage = true) }
+-            }
 +    private fun removeCapture() {
 +        val overlay = captureOverlay ?: return
 +        captureOverlay = null
@@ -301,7 +288,7 @@ index bdb47a1..33acb24 100644
 +
 +    private fun onCaptureChange(hasCapture: Boolean) {
 +        if (captureOverlay == null) return
-+        if (!hasCapture) onCaptureLost() else if (!isTrapped && !isWakeCheck) showPointer()
++        if (!hasCapture) onCaptureLost() else if (!isTrapped) showPointer()
 +    }
 +
 +    /**
@@ -361,37 +348,8 @@ index bdb47a1..33acb24 100644
 +        private fun update() {
 +            hasMouse = findMouse()
 +            refresh()
-+        }
-+    }
-+
-+    // On the lock screen the mouse and keyboard belong to the phone: a password typed there must
-+    // never reach the host.
-+    private val screenReceiver = object : BroadcastReceiver() {
-+        override fun onReceive(context: Context, intent: Intent) {
-+            isLocked = when (intent.action) {
-+                Intent.ACTION_SCREEN_OFF -> true
-+                Intent.ACTION_USER_PRESENT -> false
-+                else -> getSystemService(KeyguardManager::class.java).isKeyguardLocked
-+            }
-+            if (isLocked) setTrapped(false)
-+            handler.removeCallbacks(wakeDecisionRunnable)
-+            when (intent.action) {
-+                Intent.ACTION_SCREEN_OFF -> {
-+                    wakeMovement = 0f
-+                    isWakeCheck = hasMouse
-+                }
-+                Intent.ACTION_USER_PRESENT -> isWakeCheck = false
-+                else -> if (isWakeCheck) scheduleWakeDecision()
-             }
-+            refresh()
          }
 +    }
-+
-+    // ---- Waking up ----
-+
-+    // Android turns the screen on as soon as the mouse moves, and no app can prevent that. Only a
-+    // click should wake the phone, so if it was a mere movement the screen turns off again. That
-+    // waits until the mouse rests, because moving on would wake the phone again at once.
  
 -        val params = WindowManager.LayoutParams(
 -            1, 1,
@@ -403,34 +361,22 @@ index bdb47a1..33acb24 100644
 -            // Practically invisible. Not 0: Android then treats the window as invisible and it
 -            // can't take the focus, so the mouse wouldn't be captured.
 -            alpha = 0.01f
-+    private fun checkWake(event: MotionEvent) {
-+        if (event.buttonState != 0) return endWakeCheck()
-+        if (event.actionMasked == MotionEvent.ACTION_MOVE) wakeMovement += abs(event.x) + abs(event.y)
-+        scheduleWakeDecision()
-+    }
-+
-+    private fun scheduleWakeDecision() {
-+        handler.removeCallbacks(wakeDecisionRunnable)
-+        handler.postDelayed(wakeDecisionRunnable, WAKE_CHECK_MILLIS)
-+    }
-+
-+    private val wakeDecisionRunnable = Runnable {
-+        if (wakeMovement >= WAKE_MOVEMENT) {
-+            wakeMovement = 0f
-+            performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
-+        } else {
-+            endWakeCheck()
++    // On the lock screen the mouse and keyboard belong to the phone: a password typed there must
++    // never reach the host.
++    private val screenReceiver = object : BroadcastReceiver() {
++        override fun onReceive(context: Context, intent: Intent) {
++            isLocked = when (intent.action) {
++                Intent.ACTION_SCREEN_OFF -> true
++                Intent.ACTION_USER_PRESENT -> false
++                else -> getSystemService(KeyguardManager::class.java).isKeyguardLocked
++            }
++            if (isLocked) setTrapped(false)
++            refresh()
          }
 -        try {
 -            windowManager.addView(view, params)
 -        } catch (exception: Exception) {
 -            return
-+    }
-+
-+    private fun endWakeCheck() {
-+        handler.removeCallbacks(wakeDecisionRunnable)
-+        isWakeCheck = false
-+        refresh()
 +    }
 +
 +    private fun screenSize() = Point().also {
@@ -445,7 +391,6 @@ index bdb47a1..33acb24 100644
 +
 +    override fun onKeyEvent(event: KeyEvent): Boolean {
 +        if (scope == null || MouseTrapController.isSuspended) return false
-+        if (isWakeCheck) endWakeCheck() // someone is typing
 +        val keyId = HidKeyCodes.keyId(event)
 +        val isTrapKey = HidKeyCodes.isSameKey(keyId, settings.trapKeyId)
 +        val toggle = trapKeyDetector.onKeyEvent(event, isTrapKey)
@@ -513,10 +458,6 @@ index bdb47a1..33acb24 100644
 +
 +    private fun onMouse(event: MotionEvent): Boolean {
 +        if (!event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) return false
-+        if (isWakeCheck) {
-+            checkWake(event)
-+            return true
-+        }
 +        val previousButtons = buttonState
 +        buttonState = event.buttonState
 +        if (buttonState != previousButtons) trapKeyDetector.onMouseButton()
@@ -540,8 +481,16 @@ index bdb47a1..33acb24 100644
 +        }
 +        if (isTrapped) moveHostMouse(dx, dy, wheel) else movePhonePointer(previousButtons, dx, dy, wheel)
 +        return true
-+    }
-+
+     }
+ 
+-    companion object {
+-        fun isEnabled(context: Context): Boolean {
+-            val enabled = Settings.Secure.getString(
+-                context.contentResolver,
+-                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+-            ) ?: return false
+-            val component = ComponentName(context, MouseTrapAccessibilityService::class.java)
+-            return enabled.split(':').any { ComponentName.unflattenFromString(it) == component }
 +    private fun moveHostMouse(dx: Float, dy: Float, wheel: Float) {
 +        val settings = settings
 +        var buttons = 0
@@ -554,16 +503,8 @@ index bdb47a1..33acb24 100644
 +            dy * settings.mouseSpeed,
 +            if (settings.invertWheel) -wheel else wheel
 +        )
-     }
- 
--    companion object {
--        fun isEnabled(context: Context): Boolean {
--            val enabled = Settings.Secure.getString(
--                context.contentResolver,
--                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
--            ) ?: return false
--            val component = ComponentName(context, MouseTrapAccessibilityService::class.java)
--            return enabled.split(':').any { ComponentName.unflattenFromString(it) == component }
++    }
++
 +    // ---- The phone's own pointer ----
 +
 +    private var pointerX = 0f
@@ -587,14 +528,14 @@ index bdb47a1..33acb24 100644
 +            touchGestures.down(position)
 +        } else if (previousButtons and MotionEvent.BUTTON_PRIMARY != 0) {
 +            if (isDown(MotionEvent.BUTTON_PRIMARY)) touchGestures.move(position) else touchGestures.up(position)
-+        }
+         }
 +        if (wasPressed(MotionEvent.BUTTON_SECONDARY)) touchGestures.longPress(position)
 +        if (wasPressed(MotionEvent.BUTTON_TERTIARY)) performGlobalAction(GLOBAL_ACTION_HOME)
 +        if (wheel != 0f) {
 +            val distance = wheel * SCROLL_STEP_DP * resources.displayMetrics.density
 +            touchGestures.scroll(position, distance.toInt(), screen.y)
-         }
-     }
++        }
++    }
 +
 +    /** Lifts everything the mouse holds down, on the side it currently controls. */
 +    private fun releaseButtons() {
@@ -602,7 +543,7 @@ index bdb47a1..33acb24 100644
 +        buttonState = 0
 +        pointer.isTouching = false
 +        hostInput.releaseButtons()
-+    }
+     }
 +
 +    private fun showPointer() {
 +        pointer.showAt(pointerPosition())
