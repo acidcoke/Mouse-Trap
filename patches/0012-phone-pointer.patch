@@ -657,10 +657,10 @@ index 0000000..f2f68ff
 +}
 diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/MouseOverlays.kt b/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/MouseOverlays.kt
 new file mode 100644
-index 0000000..1f2c094
+index 0000000..0783d73
 --- /dev/null
 +++ b/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/MouseOverlays.kt
-@@ -0,0 +1,219 @@
+@@ -0,0 +1,222 @@
 +package com.atharok.btremote.presentation.services.mouseTrap
 +
 +import android.annotation.SuppressLint
@@ -679,7 +679,6 @@ index 0000000..1f2c094
 +import android.window.OnBackInvokedCallback
 +import android.window.OnBackInvokedDispatcher
 +
-+private const val CAPTURE_ATTEMPTS = 20
 +private const val CAPTURE_RETRY_MILLIS = 150L
 +
 +private fun overlayParams(width: Int, height: Int, flags: Int) = WindowManager.LayoutParams(
@@ -751,6 +750,7 @@ index 0000000..1f2c094
 +
 +    /** Removes the window right away, so the focus returns to the app below. */
 +    fun remove() {
++        removeCallbacks(captureRunnable)
 +        releasePointerCapture()
 +        windowManager.removeViewImmediate(this)
 +    }
@@ -781,13 +781,16 @@ index 0000000..1f2c094
 +
 +    /**
 +     * Android may report the focus here before its input system knows about it, and refuses the
-+     * capture then. So ask again until it works.
++     * capture then. So ask again for as long as this window has the focus but not the mouse.
 +     */
-+    private fun capture(attempts: Int = CAPTURE_ATTEMPTS) {
-+        if (attempts == 0 || !hasWindowFocus() || hasPointerCapture()) return
++    private fun capture() {
++        removeCallbacks(captureRunnable)
++        if (!hasWindowFocus() || hasPointerCapture()) return
 +        requestPointerCapture()
-+        postDelayed({ capture(attempts - 1) }, CAPTURE_RETRY_MILLIS)
++        postDelayed(captureRunnable, CAPTURE_RETRY_MILLIS)
 +    }
++
++    private val captureRunnable = Runnable { capture() }
 +
 +    override fun onPointerCaptureChange(hasCapture: Boolean) {
 +        super.onPointerCaptureChange(hasCapture)
