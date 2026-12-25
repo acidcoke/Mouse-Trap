@@ -4,7 +4,7 @@
 [![build](https://img.shields.io/github/actions/workflow/status/acidcoke/Mouse-Trap/apk.yml?label=build)](https://github.com/acidcoke/Mouse-Trap/actions/workflows/apk.yml)
 [![release](https://img.shields.io/github/v/release/acidcoke/Mouse-Trap)](https://github.com/acidcoke/Mouse-Trap/releases)
 
-**Mouse Trap** turns any Android device into a Bluetooth (Classic) HID keyboard, mouse, and trackpad designed for all platforms that accept generic Bluetooth input.
+**Mouse Trap** turns any Android device into a Bluetooth Low Energy (BLE) HID keyboard, mouse, and trackpad designed for all platforms that accept generic Bluetooth input.
 
 It is a fork of [jqssun's Bluetooth Remote](https://github.com/jqssun/android-bt-remote), which is built on top of the original [BT Remote designed for Android TV](https://gitlab.com/Atharok/BtRemote), and adds a lower-latency, faster touchpad mouse (pointer acceleration, sub-pixel tracking, and merged Bluetooth reports).
 
@@ -16,18 +16,8 @@ Unlike network remote-control tools, this does not require a companion applicati
 
 ## Compatibility
 
-- HID device (controller): Android 14+ with Bluetooth
-- HID host (target): 
-    - Android 4 and later
-    - Android TV, Google TV, and Fire OS
-    - ChromeOS
-    - iOS 13 (iPadOS 13) and later
-    - iOS 4 and later (keyboard only)
-    - tvOS 9.2 and later
-    - Mac OS X 10.3 and later
-    - Linux kernel 2.6 and later
-    - SteamOS
-    - Windows XP Service Pack 2 and later
+- HID device (controller): Android 14+ with Bluetooth Low Energy
+- HID host (target): any device that supports Bluetooth Low Energy mice and keyboards (HID over GATT), such as current versions of Android, Android TV, ChromeOS, iOS, iPadOS, Linux, macOS, and Windows
 
 ## Trapping a mouse and keyboard
 
@@ -41,7 +31,7 @@ The service sees the key presses of attached keyboards while it is on. It doesn'
 
 ## Implementation
 
-**Mouse Trap** registers with Android's `BluetoothHidDevice` profile and sends HID reports for keyboard, mouse, and remote control actions. This build uses the upstream project as a submodule in [`src`](src) with additional modifications in [`patches`](patches).
+**Mouse Trap** acts as a BLE peripheral with the HID over GATT profile and sends HID reports for keyboard, mouse, and remote control actions. This build uses the upstream project as a submodule in [`src`](src) with additional modifications in [`patches`](patches).
 
 ```shell
 git submodule update --init --recursive
