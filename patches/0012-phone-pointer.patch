@@ -31,14 +31,12 @@ index c4617e3..79f5497 100644
 -    }
  }
 diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt b/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
-index bdb47a1..f5d6e56 100644
+index bdb47a1..03b4e52 100644
 --- a/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
 +++ b/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
-@@ -1,27 +1,38 @@
- package com.atharok.btremote.presentation.services
+@@ -2,26 +2,37 @@ package com.atharok.btremote.presentation.services
  
  import android.accessibilityservice.AccessibilityService
-+import android.app.KeyguardManager
  import android.bluetooth.BluetoothProfile
 -import android.content.ComponentName
 +import android.content.BroadcastReceiver
@@ -53,6 +51,7 @@ index bdb47a1..f5d6e56 100644
  import android.os.Handler
  import android.os.Looper
 -import android.provider.Settings
++import android.os.PowerManager
 +import android.os.SystemClock
 +import android.view.Display
 +import android.view.InputDevice
@@ -85,7 +84,7 @@ index bdb47a1..f5d6e56 100644
  import kotlinx.coroutines.CoroutineScope
  import kotlinx.coroutines.Dispatchers
  import kotlinx.coroutines.SupervisorJob
-@@ -29,125 +40,387 @@ import kotlinx.coroutines.cancel
+@@ -29,125 +40,382 @@ import kotlinx.coroutines.cancel
  import kotlinx.coroutines.launch
  import org.koin.android.ext.android.inject
  
@@ -142,7 +141,7 @@ index bdb47a1..f5d6e56 100644
 +    private var isTrapped = false
 +    private var isHostConnected = false
 +    private var hasMouse = false
-+    private var isLocked = false
++    private var isScreenOn = true
 +    /** The capture is paused so that the app below gets the focus (typing, back). */
 +    private var isPaused = false
 +    private var captureOverlay: CaptureOverlay? = null
@@ -163,13 +162,12 @@ index bdb47a1..f5d6e56 100644
 +        pointer = PointerOverlay(this, windowManager)
 +        screenSize().let { pointerX = it.x / 2f; pointerY = it.y / 2f }
 +
-+        isLocked = getSystemService(KeyguardManager::class.java).isKeyguardLocked
++        isScreenOn = getSystemService(PowerManager::class.java).isInteractive
 +        hasMouse = findMouse()
 +        inputManager.registerInputDeviceListener(inputDeviceListener, handler)
 +        val screenActions = IntentFilter().apply {
 +            addAction(Intent.ACTION_SCREEN_OFF)
 +            addAction(Intent.ACTION_SCREEN_ON)
-+            addAction(Intent.ACTION_USER_PRESENT)
 +        }
 +        registerReceiver(screenReceiver, screenActions)
 +
@@ -250,7 +248,7 @@ index bdb47a1..f5d6e56 100644
 +    /** Adds or removes the capturing window to match the current state. */
 +    fun refresh() {
 +        if (scope == null) return
-+        val shouldCapture = hasMouse && !isLocked && !isPaused && !MouseTrapController.isSuspended &&
++        val shouldCapture = hasMouse && isScreenOn && !isPaused && !MouseTrapController.isSuspended &&
 +                (isTrapped || settings.phonePointer)
 +        if (!shouldCapture) {
 +            removeCapture()
@@ -361,16 +359,12 @@ index bdb47a1..f5d6e56 100644
 -            // Practically invisible. Not 0: Android then treats the window as invisible and it
 -            // can't take the focus, so the mouse wouldn't be captured.
 -            alpha = 0.01f
-+    // On the lock screen the mouse and keyboard belong to the phone: a password typed there must
-+    // never reach the host.
++    // Turning the screen off always ends the trap, so that a password typed to unlock the phone
++    // doesn't reach the host by accident. The trap key can start it again on the lock screen.
 +    private val screenReceiver = object : BroadcastReceiver() {
 +        override fun onReceive(context: Context, intent: Intent) {
-+            isLocked = when (intent.action) {
-+                Intent.ACTION_SCREEN_OFF -> true
-+                Intent.ACTION_USER_PRESENT -> false
-+                else -> getSystemService(KeyguardManager::class.java).isKeyguardLocked
-+            }
-+            if (isLocked) setTrapped(false)
++            isScreenOn = intent.action == Intent.ACTION_SCREEN_ON
++            if (!isScreenOn) setTrapped(false)
 +            refresh()
          }
 -        try {
@@ -403,7 +397,7 @@ index bdb47a1..f5d6e56 100644
 -        showTrapToast(this, trapped = true, settings = settingsStore.settings.value)
 +        // While not trapped the keys are for the app below, which needs the focus to get them.
 +        if (!isTrapped && !consumed && !toggle && HidKeyCodes.isSendable(keyId)) letAppBelowReceiveKeys()
-+        if (toggle && !isLocked) setTrapped(!isTrapped)
++        if (toggle && isScreenOn) setTrapped(!isTrapped)
 +        return consumed
      }
  
@@ -528,14 +522,14 @@ index bdb47a1..f5d6e56 100644
 +            touchGestures.down(position)
 +        } else if (previousButtons and MotionEvent.BUTTON_PRIMARY != 0) {
 +            if (isDown(MotionEvent.BUTTON_PRIMARY)) touchGestures.move(position) else touchGestures.up(position)
-         }
++        }
 +        if (wasPressed(MotionEvent.BUTTON_SECONDARY)) touchGestures.longPress(position)
 +        if (wasPressed(MotionEvent.BUTTON_TERTIARY)) performGlobalAction(GLOBAL_ACTION_HOME)
 +        if (wheel != 0f) {
 +            val distance = wheel * SCROLL_STEP_DP * resources.displayMetrics.density
 +            touchGestures.scroll(position, distance.toInt(), screen.y)
-+        }
-+    }
+         }
+     }
 +
 +    /** Lifts everything the mouse holds down, on the side it currently controls. */
 +    private fun releaseButtons() {
@@ -543,7 +537,7 @@ index bdb47a1..f5d6e56 100644
 +        buttonState = 0
 +        pointer.isTouching = false
 +        hostInput.releaseButtons()
-     }
++    }
 +
 +    private fun showPointer() {
 +        pointer.showAt(pointerPosition())

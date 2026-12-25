@@ -33,9 +33,9 @@ Unlike network remote-control tools, this does not require a companion applicati
 
 The mouse trap runs as an Android accessibility service, so it works on top of every app. Turn on **Mouse Trap** in the phone's accessibility settings. If Android refuses this for an APK you installed yourself, open the app's info page first and choose *Allow restricted settings* in its menu (Android 13 and later).
 
-- **Trapped** (press the trap key, Ctrl by default): the mouse and keyboard attached to the phone control the connected device. This ends when the device disconnects or the phone locks.
+- **Trapped** (press the trap key, Ctrl by default): the mouse and keyboard attached to the phone control the connected device. This ends when the device disconnects or the screen turns off. It can be started again on the lock screen; what you type goes to the device then, a password too.
 - **Not trapped**: the mouse moves the app's own pointer on the phone, a circle with a dot. Left click taps, right click presses and holds, the wheel swipes, and the middle button goes to the home screen. The on-screen keyboard may not work in this mode; the pointer can be turned off in the app.
-- **Screen off**: Android wakes the phone as soon as the mouse moves, and an app can't prevent that. On the lock screen the mouse works as usual, with Android's own pointer.
+- **Screen off**: Android wakes the phone as soon as the mouse moves, and an app can't prevent that. The app's pointer works on the lock screen too.
 
 The service sees the key presses of attached keyboards while it is on. It doesn't store them or read the content of the screen, and sends them only to the connected device while trapped.
 
