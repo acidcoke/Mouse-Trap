@@ -31,7 +31,7 @@ index c4617e3..79f5497 100644
 -    }
  }
 diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt b/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
-index bdb47a1..03b4e52 100644
+index bdb47a1..60ed55e 100644
 --- a/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
 +++ b/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
 @@ -2,26 +2,37 @@ package com.atharok.btremote.presentation.services
@@ -84,7 +84,7 @@ index bdb47a1..03b4e52 100644
  import kotlinx.coroutines.CoroutineScope
  import kotlinx.coroutines.Dispatchers
  import kotlinx.coroutines.SupervisorJob
-@@ -29,125 +40,382 @@ import kotlinx.coroutines.cancel
+@@ -29,125 +40,396 @@ import kotlinx.coroutines.cancel
  import kotlinx.coroutines.launch
  import org.koin.android.ext.android.inject
  
@@ -94,6 +94,9 @@ index bdb47a1..03b4e52 100644
 +/** Time Android gets to hand the focus over before a key or "back" is delivered. */
 +private const val FOCUS_CHANGE_MILLIS = 50L
 +private const val BACK_MILLIS = 400L
++
++/** How long the focus must be gone before the trap ends. */
++private const val FOCUS_LOST_MILLIS = 300L
 +
 +private const val POINTER_HIDE_MILLIS = 5_000L
 +private const val SCROLL_STEP_DP = 90
@@ -125,7 +128,8 @@ index bdb47a1..03b4e52 100644
 -    }
 +    private val hostInput = HostInput { id, bytes -> remoteUseCase.sendReport(id, bytes) }
 +    private val touchGestures = TouchGestures(this)
-+
+ 
+-    private var trapView: TrapInputView? = null
 +    private lateinit var windowManager: WindowManager
 +    private lateinit var inputManager: InputManager
 +    private lateinit var display: Display
@@ -133,11 +137,10 @@ index bdb47a1..03b4e52 100644
 +    private lateinit var pointer: PointerOverlay
 +    private var scope: CoroutineScope? = null
  
--    private var trapView: TrapInputView? = null
-+    private val settings: MouseTrapSettings get() = settingsStore.settings.value
- 
 -    private val isHostConnected: Boolean
 -        get() = bluetoothRepository.getDeviceHidConnectionState().value.state == BluetoothProfile.STATE_CONNECTED
++    private val settings: MouseTrapSettings get() = settingsStore.settings.value
++
 +    private var isTrapped = false
 +    private var isHostConnected = false
 +    private var hasMouse = false
@@ -291,10 +294,18 @@ index bdb47a1..03b4e52 100644
 +
 +    /**
 +     * Another window took the focus, so Android drops the capture: let go of the keyboard too.
-+     * Doesn't run when the service removes the overlay itself.
++     * Doesn't run when the service removes the overlay itself. Waits a moment, because the focus is
++     * also lost when the screen turns off, and comes back when the mouse wakes the phone at once.
 +     */
 +    private fun onFocusLost() {
-+        if (captureOverlay != null) setTrapped(false)
++        handler.removeCallbacks(focusLostRunnable)
++        handler.postDelayed(focusLostRunnable, FOCUS_LOST_MILLIS)
++    }
++
++    private val focusLostRunnable = Runnable {
++        val overlay = captureOverlay ?: return@Runnable
++        val isInteractive = getSystemService(PowerManager::class.java).isInteractive
++        if (isInteractive && !overlay.hasWindowFocus()) setTrapped(false)
 +    }
 +
 +    private fun onCaptureLost() {
@@ -359,12 +370,15 @@ index bdb47a1..03b4e52 100644
 -            // Practically invisible. Not 0: Android then treats the window as invisible and it
 -            // can't take the focus, so the mouse wouldn't be captured.
 -            alpha = 0.01f
-+    // Turning the screen off always ends the trap, so that a password typed to unlock the phone
-+    // doesn't reach the host by accident. The trap key can start it again on the lock screen.
++    // Neither turning the screen off nor locking the phone ends the trap. While the screen is off
++    // no window has the focus, so the capture starts over with a new one afterwards.
 +    private val screenReceiver = object : BroadcastReceiver() {
 +        override fun onReceive(context: Context, intent: Intent) {
 +            isScreenOn = intent.action == Intent.ACTION_SCREEN_ON
-+            if (!isScreenOn) setTrapped(false)
++            if (!isScreenOn) {
++                handler.removeCallbacks(focusLostRunnable)
++                hostInput.releaseAll()
++            }
 +            refresh()
          }
 -        try {
@@ -522,14 +536,14 @@ index bdb47a1..03b4e52 100644
 +            touchGestures.down(position)
 +        } else if (previousButtons and MotionEvent.BUTTON_PRIMARY != 0) {
 +            if (isDown(MotionEvent.BUTTON_PRIMARY)) touchGestures.move(position) else touchGestures.up(position)
-+        }
+         }
 +        if (wasPressed(MotionEvent.BUTTON_SECONDARY)) touchGestures.longPress(position)
 +        if (wasPressed(MotionEvent.BUTTON_TERTIARY)) performGlobalAction(GLOBAL_ACTION_HOME)
 +        if (wheel != 0f) {
 +            val distance = wheel * SCROLL_STEP_DP * resources.displayMetrics.density
 +            touchGestures.scroll(position, distance.toInt(), screen.y)
-         }
-     }
++        }
++    }
 +
 +    /** Lifts everything the mouse holds down, on the side it currently controls. */
 +    private fun releaseButtons() {
@@ -537,7 +551,7 @@ index bdb47a1..03b4e52 100644
 +        buttonState = 0
 +        pointer.isTouching = false
 +        hostInput.releaseButtons()
-+    }
+     }
 +
 +    private fun showPointer() {
 +        pointer.showAt(pointerPosition())
@@ -632,10 +646,10 @@ index 0000000..f2f68ff
 +}
 diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/MouseOverlays.kt b/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/MouseOverlays.kt
 new file mode 100644
-index 0000000..49d17c5
+index 0000000..12f5352
 --- /dev/null
 +++ b/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/MouseOverlays.kt
-@@ -0,0 +1,219 @@
+@@ -0,0 +1,232 @@
 +package com.atharok.btremote.presentation.services.mouseTrap
 +
 +import android.annotation.SuppressLint
@@ -654,6 +668,9 @@ index 0000000..49d17c5
 +import android.view.WindowManager
 +import android.window.OnBackInvokedCallback
 +import android.window.OnBackInvokedDispatcher
++
++private const val CAPTURE_ATTEMPTS = 20
++private const val CAPTURE_RETRY_MILLIS = 150L
 +
 +private fun overlayParams(width: Int, height: Int, flags: Int) = WindowManager.LayoutParams(
 +    width,
@@ -758,10 +775,20 @@ index 0000000..49d17c5
 +        super.onWindowFocusChanged(hasWindowFocus)
 +        if (hasWindowFocus) {
 +            hadFocus = true
-+            requestPointerCapture()
++            capture()
 +        } else if (hadFocus) {
 +            onFocusLost()
 +        }
++    }
++
++    /**
++     * Android may report the focus here before its input system knows about it, and refuses the
++     * capture then. So ask again until it works.
++     */
++    private fun capture(attempts: Int = CAPTURE_ATTEMPTS) {
++        if (attempts == 0 || !hasWindowFocus() || hasPointerCapture()) return
++        requestPointerCapture()
++        postDelayed({ capture(attempts - 1) }, CAPTURE_RETRY_MILLIS)
 +    }
 +
 +    override fun onPointerCaptureChange(hasCapture: Boolean) {
