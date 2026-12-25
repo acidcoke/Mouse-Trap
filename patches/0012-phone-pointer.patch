@@ -4,6 +4,19 @@ Date: Wed, 23 Dec 2026 18:55:24 +0000
 Subject: [PATCH] always capture the mouse in the accessibility service
 
 
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 7a7f2b2..33d1a99 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -17,7 +17,7 @@ android {
+ 
+     defaultConfig {
+         applicationId = "com.atharok.btremote"
+-        minSdk = 28
++        minSdk = 34
+         targetSdk = 36
+         versionCode = 26
+         versionName = "1.12.1"
 diff --git a/app/src/main/java/com/atharok/btremote/presentation/activities/MainActivity.kt b/app/src/main/java/com/atharok/btremote/presentation/activities/MainActivity.kt
 index c4617e3..79f5497 100644
 --- a/app/src/main/java/com/atharok/btremote/presentation/activities/MainActivity.kt
@@ -31,10 +44,10 @@ index c4617e3..79f5497 100644
 -    }
  }
 diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt b/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
-index bdb47a1..60ed55e 100644
+index bdb47a1..78dbf95 100644
 --- a/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
 +++ b/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
-@@ -2,26 +2,37 @@ package com.atharok.btremote.presentation.services
+@@ -2,26 +2,36 @@ package com.atharok.btremote.presentation.services
  
  import android.accessibilityservice.AccessibilityService
  import android.bluetooth.BluetoothProfile
@@ -47,7 +60,6 @@ index bdb47a1..60ed55e 100644
 +import android.graphics.Point
 +import android.hardware.display.DisplayManager
 +import android.hardware.input.InputManager
-+import android.os.Build
  import android.os.Handler
  import android.os.Looper
 -import android.provider.Settings
@@ -84,7 +96,7 @@ index bdb47a1..60ed55e 100644
  import kotlinx.coroutines.CoroutineScope
  import kotlinx.coroutines.Dispatchers
  import kotlinx.coroutines.SupervisorJob
-@@ -29,125 +40,396 @@ import kotlinx.coroutines.cancel
+@@ -29,125 +39,395 @@ import kotlinx.coroutines.cancel
  import kotlinx.coroutines.launch
  import org.koin.android.ext.android.inject
  
@@ -345,8 +357,7 @@ index bdb47a1..60ed55e 100644
 +    /** Whether there is a mouse to capture. */
 +    private fun findMouse(): Boolean = InputDevice.getDeviceIds().any { id ->
 +        val device = InputDevice.getDevice(id) ?: return@any false
-+        isMouse(device) && !device.isVirtual &&
-+                (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || device.isExternal)
++        isMouse(device) && !device.isVirtual && device.isExternal
 +    }
 +
 +    private val inputDeviceListener = object : InputManager.InputDeviceListener {
@@ -646,10 +657,10 @@ index 0000000..f2f68ff
 +}
 diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/MouseOverlays.kt b/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/MouseOverlays.kt
 new file mode 100644
-index 0000000..12f5352
+index 0000000..1f2c094
 --- /dev/null
 +++ b/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/MouseOverlays.kt
-@@ -0,0 +1,232 @@
+@@ -0,0 +1,219 @@
 +package com.atharok.btremote.presentation.services.mouseTrap
 +
 +import android.annotation.SuppressLint
@@ -659,7 +670,6 @@ index 0000000..12f5352
 +import android.graphics.Paint
 +import android.graphics.PixelFormat
 +import android.graphics.Point
-+import android.os.Build
 +import android.view.Gravity
 +import android.view.InputDevice
 +import android.view.KeyEvent
@@ -681,12 +691,8 @@ index 0000000..12f5352
 +).apply {
 +    gravity = Gravity.TOP or Gravity.LEFT
 +    // Position 0,0 is the corner of the screen, also with a camera cutout or system bars there.
-+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-+        layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-+        fitInsetsTypes = 0
-+    } else {
-+        layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-+    }
++    layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
++    fitInsetsTypes = 0
 +}
 +
 +/**
@@ -723,9 +729,7 @@ index 0000000..12f5352
 +        // Deliver each mouse movement as soon as it arrives instead of batching it to the display
 +        // frame: the mouse and the display tick at different rates, and batching made some frames
 +        // hold two movements and others none, so the pointer stuttered on the host.
-+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-+            requestUnbufferedDispatch(InputDevice.SOURCE_MOUSE_RELATIVE)
-+        }
++        requestUnbufferedDispatch(InputDevice.SOURCE_MOUSE_RELATIVE)
 +    }
 +
 +    private var hadFocus = false
@@ -754,20 +758,14 @@ index 0000000..12f5352
 +    override fun onAttachedToWindow() {
 +        super.onAttachedToWindow()
 +        requestFocus()
-+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-+            val callback = OnBackInvokedCallback { onBack() }
-+            findOnBackInvokedDispatcher()?.registerOnBackInvokedCallback(
-+                OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback
-+            )
-+            backCallback = callback
-+        }
++        val callback = OnBackInvokedCallback { onBack() }
++        findOnBackInvokedDispatcher()?.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback)
++        backCallback = callback
 +    }
 +
 +    override fun onDetachedFromWindow() {
-+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-+            backCallback?.let { findOnBackInvokedDispatcher()?.unregisterOnBackInvokedCallback(it) }
-+            backCallback = null
-+        }
++        backCallback?.let { findOnBackInvokedDispatcher()?.unregisterOnBackInvokedCallback(it) }
++        backCallback = null
 +        super.onDetachedFromWindow()
 +    }
 +

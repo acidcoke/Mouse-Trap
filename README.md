@@ -16,7 +16,7 @@ Unlike network remote-control tools, this does not require a companion applicati
 
 ## Compatibility
 
-- HID device (controller): Android 9.0+ with Bluetooth
+- HID device (controller): Android 14+ with Bluetooth
 - HID host (target): 
     - Android 4 and later
     - Android TV, Google TV, and Fire OS
