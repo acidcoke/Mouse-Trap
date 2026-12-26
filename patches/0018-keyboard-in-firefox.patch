@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 21:41:58 +0000
+Subject: [PATCH] Open the on-screen keyboard in Firefox
+
+Any click in an app that shows a web page with Gecko hands over the focus.
+In all apps a click that leads to a text field, like one on an address bar,
+opens the keyboard as well.
+
+diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt b/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
+index 203b25c..105f7cc 100644
+--- a/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
++++ b/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
+@@ -20,6 +20,7 @@ import android.view.MotionEvent
+ import android.view.ViewConfiguration
+ import android.view.WindowManager
+ import android.view.accessibility.AccessibilityEvent
++import android.view.accessibility.AccessibilityNodeInfo
+ import android.widget.Toast
+ import com.atharok.btremote.R
+ import com.atharok.btremote.domain.usecases.BluetoothHidServiceUseCase
+@@ -60,8 +61,12 @@ private const val ARROW_HIDE_MILLIS = 100L
+ /** How long that window steps aside for a tap. */
+ private const val TAP_MILLIS = 150L
+ /** Time the on-screen keyboard gets to appear, and how often to look whether it is still open. */
+-private const val KEYBOARD_OPEN_MILLIS = 1_500L
++private const val KEYBOARD_OPEN_MILLIS = 2_000L
+ private const val KEYBOARD_CHECK_MILLIS = 300L
++/** When to look whether a click put the cursor into a text field. */
++private val CURSOR_CHECK_MILLIS = longArrayOf(350L, 900L)
++/** When to ask the app for the keyboard if it didn't open by itself. */
++private const val KEYBOARD_REQUEST_MILLIS = 700L
+ 
+ private const val SCROLL_STEP_DP = 90
+ 
+@@ -167,7 +172,7 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+     /** An app put the cursor into a text field by itself, e.g. when a search opens. */
+     override fun onAccessibilityEvent(event: AccessibilityEvent) {
+         if (event.eventType != AccessibilityEvent.TYPE_VIEW_FOCUSED) return
+-        if (captureOverlay != null && !isTrapped && event.source?.isEditable == true) enterKeyboardMode()
++        if (captureOverlay != null && !isTrapped && event.source?.isEditable == true) openKeyboard()
+     }
+ 
+     override fun onInterrupt() {}
+@@ -275,6 +280,32 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+         if (!isKeyboardMode) return
+         isKeyboardMode = false
+         handler.removeCallbacks(keyboardCheckRunnable)
++        handler.removeCallbacks(requestKeyboardRunnable)
++    }
++
++    /**
++     * For a text field that already has the cursor. The app asked for the keyboard before it had
++     * the focus, so Android ignored that, and not every app asks again.
++     */
++    private fun openKeyboard() {
++        enterKeyboardMode()
++        handler.removeCallbacks(requestKeyboardRunnable)
++        handler.postDelayed(requestKeyboardRunnable, KEYBOARD_REQUEST_MILLIS)
++    }
++
++    private val requestKeyboardRunnable = Runnable {
++        if (!isKeyboardMode || screenContent.isKeyboardOpen()) return@Runnable
++        screenContent.focusedTextField()?.performAction(AccessibilityNodeInfo.ACTION_CLICK)
++    }
++
++    /** The text field that had the cursor before the last click. */
++    private var previousTextField: AccessibilityNodeInfo? = null
++
++    /** A click on something else, e.g. an address bar, can open a text field too. */
++    private val cursorCheckRunnable = Runnable {
++        if (captureOverlay == null || isTrapped) return@Runnable
++        val textField = screenContent.focusedTextField()
++        if (textField != null && textField != previousTextField) openKeyboard()
+     }
+ 
+     private val keyboardCheckRunnable = object : Runnable {
+@@ -594,6 +625,8 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+ 
+     private fun pressLeft(position: Point) {
+         if (isKeyboardMode || !screenContent.mayBeTextField(position)) {
++            handler.removeCallbacks(cursorCheckRunnable)
++            if (!isKeyboardMode) previousTextField = screenContent.focusedTextField()
+             touchGestures.down(position)
+             return
+         }
+@@ -615,6 +648,7 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+         val start = textFieldPress
+         if (start == null) {
+             touchGestures.up(position)
++            if (!isKeyboardMode) CURSOR_CHECK_MILLIS.forEach { handler.postDelayed(cursorCheckRunnable, it) }
+             return
+         }
+         forgetTextFieldPress()
+diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/ScreenContent.kt b/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/ScreenContent.kt
+index bfa7701..ccee40c 100644
+--- a/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/ScreenContent.kt
++++ b/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/ScreenContent.kt
+@@ -6,11 +6,20 @@ import android.graphics.Rect
+ import android.view.accessibility.AccessibilityNodeInfo
+ import android.view.accessibility.AccessibilityWindowInfo
+ 
++private const val GECKO_ROLE = "AccessibilityNodeInfo.geckoRole"
++
+ /** The little the service has to know about the screen to work with the on-screen keyboard. */
+ internal class ScreenContent(private val service: AccessibilityService) {
+ 
+     fun isKeyboardOpen(): Boolean = service.windows.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+ 
++    /** The text field with the cursor, in the app below. */
++    fun focusedTextField(): AccessibilityNodeInfo? = service.windows
++        .filter { it.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY && it.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD }
++        .firstNotNullOfOrNull { window ->
++            window.root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable }
++        }
++
+     /** Whether a tap there may open the keyboard; also true if the app doesn't tell what is there. */
+     fun mayBeTextField(position: Point): Boolean {
+         val bounds = Rect()
+@@ -24,6 +33,8 @@ internal class ScreenContent(private val service: AccessibilityService) {
+     }
+ 
+     private fun mayBeTextField(node: AccessibilityNodeInfo, position: Point, bounds: Rect): Boolean {
++        // Firefox and its relatives describe web pages too unreliably, so there any tap counts.
++        if (GECKO_ROLE in node.extras.keySet()) return true
+         node.getBoundsInScreen(bounds)
+         if (!node.isVisibleToUser || !bounds.contains(position.x, position.y)) return false
+         if (node.isEditable) return true
