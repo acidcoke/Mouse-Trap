@@ -1,0 +1,320 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 20:47:32 +0000
+Subject: [PATCH] Hide the Android arrow next to the own pointer
+
+While the mouse can't be captured, because the on-screen keyboard is open
+or keys are typed, Android showed its arrow as well. An invisible window
+now sets it to no icon at the first mouse event.
+
+diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt b/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
+index ab2eaee..203b25c 100644
+--- a/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
++++ b/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
+@@ -24,6 +24,7 @@ import android.widget.Toast
+ import com.atharok.btremote.R
+ import com.atharok.btremote.domain.usecases.BluetoothHidServiceUseCase
+ import com.atharok.btremote.domain.usecases.RemoteUseCase
++import com.atharok.btremote.presentation.services.mouseTrap.ArrowHider
+ import com.atharok.btremote.presentation.services.mouseTrap.CaptureOverlay
+ import com.atharok.btremote.presentation.services.mouseTrap.HostInput
+ import com.atharok.btremote.presentation.services.mouseTrap.MouseTrapController
+@@ -53,7 +54,11 @@ private const val BACK_MILLIS = 400L
+ private const val FOCUS_LOST_MILLIS = 300L
+ 
+ /** Time the app below gets to take the focus before it is tapped. */
+-private const val KEYBOARD_TAP_DELAY_MILLIS = 200L
++private const val TAP_DELAY_MILLIS = 200L
++/** How long the window that hides Android's arrow stays after the first mouse event. */
++private const val ARROW_HIDE_MILLIS = 100L
++/** How long that window steps aside for a tap. */
++private const val TAP_MILLIS = 150L
+ /** Time the on-screen keyboard gets to appear, and how often to look whether it is still open. */
+ private const val KEYBOARD_OPEN_MILLIS = 1_500L
+ private const val KEYBOARD_CHECK_MILLIS = 300L
+@@ -83,6 +88,7 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+     private lateinit var display: Display
+     private lateinit var settingsStore: MouseTrapSettingsStore
+     private lateinit var pointer: PointerOverlay
++    private lateinit var arrowHider: ArrowHider
+     private var scope: CoroutineScope? = null
+ 
+     private val settings: MouseTrapSettings get() = settingsStore.settings.value
+@@ -93,11 +99,7 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+     private var isScreenOn = true
+     /** The capture is paused so that the app below gets the focus (typing, back). */
+     private var isPaused = false
+-    /**
+-     * The on-screen keyboard is in use. It only opens for the app that has the focus, so the mouse
+-     * isn't captured then. Its events come through [onMotionEvent] instead, where Android also
+-     * shows its own arrow.
+-     */
++    /** The on-screen keyboard is in use. It only opens for the app that has the focus. */
+     private var isKeyboardMode = false
+     private var captureOverlay: CaptureOverlay? = null
+ 
+@@ -111,6 +113,7 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+         display = getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY)
+         settingsStore = MouseTrapSettingsStore.get(this)
+         pointer = PointerOverlay(this, windowManager)
++        arrowHider = ArrowHider(this, windowManager, ::onArrowHiderEvent)
+         screenSize().let { pointerX = it.x / 2f; pointerY = it.y / 2f }
+ 
+         isScreenOn = getSystemService(PowerManager::class.java).isInteractive
+@@ -156,6 +159,7 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+         isTrapped = false
+         isPaused = false
+         leaveKeyboardMode()
++        stopFreeMouse()
+         hostInput.releaseAll()
+         removeCapture()
+     }
+@@ -200,7 +204,9 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+         if (!canCapture || isTrapped) leaveKeyboardMode()
+         if (!canCapture || isPaused || isKeyboardMode) {
+             removeCapture()
++            if (canCapture && !isTrapped) startFreeMouse() else stopFreeMouse()
+         } else if (captureOverlay == null) {
++            stopFreeMouse()
+             captureOverlay = CaptureOverlay(this, windowManager, ::onMouse, ::onCaptureChange, ::onFocusLost, ::onBack)
+                 .takeIf { it.show() }
+         }
+@@ -262,7 +268,6 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+         if (isKeyboardMode) return
+         isKeyboardMode = true
+         refresh()
+-        listenToMouse(true)
+         handler.postDelayed(keyboardCheckRunnable, KEYBOARD_OPEN_MILLIS)
+     }
+ 
+@@ -270,8 +275,6 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+         if (!isKeyboardMode) return
+         isKeyboardMode = false
+         handler.removeCallbacks(keyboardCheckRunnable)
+-        listenToMouse(false)
+-        releaseButtons()
+     }
+ 
+     private val keyboardCheckRunnable = object : Runnable {
+@@ -285,8 +288,99 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+         }
+     }
+ 
++    // ---- Mouse while it isn't captured ----
++
++    /**
++     * The app below has the focus, so the mouse can't be captured. Its events come through
++     * [onMotionEvent] instead. Before that, [arrowHider] has to see one of them to hide Android's
++     * arrow, which would show up next to the own pointer.
++     */
++    private var isMouseFree = false
++    private var isListeningToMouse = false
++    private var isArrowHiding = false
++    private var pendingTap: Point? = null
++
++    private fun startFreeMouse() {
++        if (isMouseFree) return
++        isMouseFree = true
++        arrowHider.show()
++    }
++
++    private fun stopFreeMouse() {
++        if (!isMouseFree) return
++        isMouseFree = false
++        isArrowHiding = false
++        pendingTap = null
++        handler.removeCallbacks(arrowHiddenRunnable)
++        handler.removeCallbacks(arrowHiderRunnable)
++        handler.removeCallbacks(tapRunnable)
++        arrowHider.hide()
++        if (isListeningToMouse) listenToMouse(false)
++        releaseButtons()
++    }
++
++    private fun onArrowHiderEvent(event: MotionEvent) {
++        if (!isMouseFree) return
++        val isMouse = event.isFromSource(InputDevice.SOURCE_MOUSE)
++        if (isMouse) {
++            if (!isArrowHiding) {
++                isArrowHiding = true
++                handler.postDelayed(arrowHiddenRunnable, ARROW_HIDE_MILLIS)
++            }
++            // Touches would end up in the window of the arrow hider, so a click is handled as a
++            // whole when the button is released.
++            moveFreeMouse(event, buttons = 0)
++        }
++        when (event.actionMasked) {
++            MotionEvent.ACTION_DOWN -> {
++                handler.removeCallbacks(arrowHiddenRunnable)
++                if (isMouse) trapKeyDetector.onMouseButton()
++            }
++            MotionEvent.ACTION_CANCEL -> onArrowHidden()
++            // Also for a finger: its first tap is passed on, the next ones must not be in the way.
++            MotionEvent.ACTION_UP -> {
++                val position = if (isMouse) pointerPosition() else Point(event.rawX.toInt(), event.rawY.toInt())
++                onArrowHidden()
++                if (event.eventTime - event.downTime > ViewConfiguration.getLongPressTimeout()) return
++                if (screenContent.mayBeTextField(position)) enterKeyboardMode()
++                tapSoon(position)
++            }
++        }
++    }
++
++    private fun onArrowHidden() {
++        handler.removeCallbacks(arrowHiddenRunnable)
++        handler.removeCallbacks(arrowHiderRunnable)
++        arrowHider.hide()
++        listenToMouse(true)
++        pendingTap?.let { tapSoon(it) } // the change above would cancel a running touch
++    }
++
++    private val arrowHiddenRunnable = Runnable { onArrowHidden() }
++
++    private val arrowHiderRunnable = Runnable { if (!isListeningToMouse) arrowHider.show() }
++
++    private fun tapSoon(position: Point) {
++        pendingTap = position
++        handler.removeCallbacks(tapRunnable)
++        handler.postDelayed(tapRunnable, TAP_DELAY_MILLIS)
++    }
++
++    private val tapRunnable = Runnable {
++        val position = pendingTap ?: return@Runnable
++        if (isArrowHiding && !isListeningToMouse) return@Runnable // onArrowHidden() does it
++        pendingTap = null
++        if (!isListeningToMouse) {
++            arrowHider.hide()
++            handler.postDelayed(arrowHiderRunnable, TAP_MILLIS)
++        }
++        touchGestures.down(position)
++        touchGestures.up(position)
++    }
++
+     /** While on, all mouse events go to [onMotionEvent] and not to the app below. */
+     private fun listenToMouse(listen: Boolean) {
++        isListeningToMouse = listen
+         val info = serviceInfo ?: return // null while Android disconnects the service
+         info.motionEventSources = if (listen) InputDevice.SOURCE_MOUSE else 0
+         serviceInfo = info
+@@ -419,9 +513,12 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+         return true
+     }
+ 
+-    /** The mouse while it isn't captured, see [isKeyboardMode]. */
++    /** The mouse while it isn't captured, see [isMouseFree]. */
+     override fun onMotionEvent(event: MotionEvent) {
+-        if (!isKeyboardMode) return
++        if (isListeningToMouse) moveFreeMouse(event, event.buttonState)
++    }
++
++    private fun moveFreeMouse(event: MotionEvent, buttons: Int) {
+         var dx = 0f
+         var dy = 0f
+         var wheel = 0f
+@@ -436,7 +533,7 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+                 dy += event.getAxisValue(MotionEvent.AXIS_RELATIVE_Y)
+             }
+         }
+-        onMouse(event.buttonState, dx, dy, wheel)
++        onMouse(buttons, dx, dy, wheel)
+     }
+ 
+     private fun onMouse(buttons: Int, dx: Float, dy: Float, wheel: Float) {
+@@ -522,10 +619,7 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+         }
+         forgetTextFieldPress()
+         enterKeyboardMode()
+-        handler.postDelayed({
+-            touchGestures.down(start)
+-            touchGestures.up(start)
+-        }, KEYBOARD_TAP_DELAY_MILLIS)
++        tapSoon(start)
+     }
+ 
+     /** It isn't a click but a long press or a drag, so the touch starts after all. */
+diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/MouseOverlays.kt b/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/MouseOverlays.kt
+index 0783d73..a7a4098 100644
+--- a/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/MouseOverlays.kt
++++ b/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/MouseOverlays.kt
+@@ -11,6 +11,7 @@ import android.view.Gravity
+ import android.view.InputDevice
+ import android.view.KeyEvent
+ import android.view.MotionEvent
++import android.view.PointerIcon
+ import android.view.View
+ import android.view.WindowManager
+ import android.window.OnBackInvokedCallback
+@@ -220,3 +221,47 @@ internal class PointerOverlay(context: Context, private val windowManager: Windo
+         canvas.drawCircle(center, center, radius, stroke)
+     }
+ }
++
++/**
++ * Invisible window over the whole screen that hides Android's own arrow. The window below the arrow
++ * decides how it looks, and Android keeps that until another window gets a mouse event.
++ *
++ * All mouse and touch events go to [onEvent] while it is shown.
++ */
++@SuppressLint("ViewConstructor")
++internal class ArrowHider(
++    context: Context,
++    private val windowManager: WindowManager,
++    private val onEvent: (MotionEvent) -> Unit
++) : View(context) {
++
++    private val params = overlayParams(
++        WindowManager.LayoutParams.MATCH_PARENT,
++        WindowManager.LayoutParams.MATCH_PARENT,
++        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
++    )
++    private var isAdded = false
++
++    fun show() {
++        if (!isAdded) isAdded = windowManager.addOverlay(this, params)
++    }
++
++    fun hide() {
++        if (!isAdded) return
++        isAdded = false
++        windowManager.removeViewImmediate(this)
++    }
++
++    override fun onResolvePointerIcon(event: MotionEvent, pointerIndex: Int): PointerIcon =
++        PointerIcon.getSystemIcon(context, PointerIcon.TYPE_NULL)
++
++    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
++        onEvent(event)
++        return true
++    }
++
++    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
++        onEvent(event)
++        return true
++    }
++}
+diff --git a/app/src/main/res/values-de/strings.xml b/app/src/main/res/values-de/strings.xml
+index 10d444f..00cb5c4 100644
+--- a/app/src/main/res/values-de/strings.xml
++++ b/app/src/main/res/values-de/strings.xml
+@@ -202,7 +202,7 @@
+     <string name="mouse_trap_reset">Auf Standard zurücksetzen</string>
+     <string name="mouse_trap_phone_pointer">Mauszeiger auf dem Handy</string>
+     <string name="mouse_trap_phone_pointer_switch">Maus immer fangen und eigenen Zeiger zeigen</string>
+-    <string name="mouse_trap_phone_pointer_description">Linksklick tippt, Rechtsklick drückt lange, das Mausrad wischt, die mittlere Taste geht zum Startbildschirm. Solange die Bildschirmtastatur offen ist, kann zusätzlich der Pfeil von Android erscheinen.</string>
++    <string name="mouse_trap_phone_pointer_description">Linksklick tippt, Rechtsklick drückt lange, das Mausrad wischt, die mittlere Taste geht zum Startbildschirm.</string>
+     <string name="mouse_trap_service_off">Schalte zuerst „Mouse Trap“ in den Bedienungshilfen ein.</string>
+     <string name="mouse_trap_open_accessibility">Bedienungshilfen öffnen</string>
+     <string name="mouse_trap_accessibility_description">Fängt Maus und Tastatur, die am Handy angeschlossen sind, und schickt ihre Eingaben an das verbundene Bluetooth-Gerät. Auf dem Handy zeigt der Dienst einen eigenen Mauszeiger und macht aus Klicks Berührungen.\n\nSolange der Dienst an ist, sieht er alle Tastendrücke angeschlossener Tastaturen. Er speichert sie nicht und schickt sie nur an das verbundene Gerät, solange die Tastatur gefangen ist. Den Bildschirminhalt schaut er nur an, um Eingabefelder und die Bildschirmtastatur zu erkennen, und speichert oder verschickt ihn nicht.</string>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 1675227..6d87176 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -309,7 +309,7 @@
+     <string name="mouse_trap_reset">Reset to defaults</string>
+     <string name="mouse_trap_phone_pointer">Pointer on the phone</string>
+     <string name="mouse_trap_phone_pointer_switch">Always capture the mouse and show an own pointer</string>
+-    <string name="mouse_trap_phone_pointer_description">Left click taps, right click presses and holds, the wheel swipes, the middle button goes to the home screen. While the on-screen keyboard is open, Android\'s own arrow can show up too.</string>
++    <string name="mouse_trap_phone_pointer_description">Left click taps, right click presses and holds, the wheel swipes, the middle button goes to the home screen.</string>
+     <string name="mouse_trap_service_off">Turn on \"Mouse Trap\" in the accessibility settings first.</string>
+     <string name="mouse_trap_open_accessibility">Open accessibility settings</string>
+     <string name="mouse_trap_accessibility_description">Captures the mouse and keyboard attached to the phone and sends their input to the connected Bluetooth device. On the phone, the service shows its own mouse pointer and turns clicks into touches.\n\nWhile it is on, the service sees all key presses of attached keyboards. It does not store them, and only sends them to the connected device while the keyboard is trapped. It looks at the content of the screen only to notice text fields and the on-screen keyboard, and neither stores nor sends it.</string>
