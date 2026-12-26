@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 17:54:27 +0000
+Subject: [PATCH] Keep the own pointer visible
+
+It no longer disappears after five seconds without a movement or while
+typing on the phone.
+
+diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt b/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
+index 78dbf95..ae46119 100644
+--- a/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
++++ b/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
+@@ -49,7 +49,6 @@ private const val BACK_MILLIS = 400L
+ /** How long the focus must be gone before the trap ends. */
+ private const val FOCUS_LOST_MILLIS = 300L
+ 
+-private const val POINTER_HIDE_MILLIS = 5_000L
+ private const val SCROLL_STEP_DP = 90
+ 
+ /**
+@@ -174,9 +173,10 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+     /** Adds or removes the capturing window to match the current state. */
+     fun refresh() {
+         if (scope == null) return
+-        val shouldCapture = hasMouse && isScreenOn && !isPaused && !MouseTrapController.isSuspended &&
++        val canCapture = hasMouse && isScreenOn && !MouseTrapController.isSuspended &&
+                 (isTrapped || settings.phonePointer)
+-        if (!shouldCapture) {
++        if (!canCapture) hidePointer()
++        if (!canCapture || isPaused) {
+             removeCapture()
+         } else if (captureOverlay == null) {
+             captureOverlay = CaptureOverlay(this, windowManager, ::onMouse, ::onCaptureChange, ::onFocusLost, ::onBack)
+@@ -214,7 +214,8 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+ 
+     private fun onCaptureLost() {
+         releaseButtons()
+-        hidePointer()
++        // It stays during a pause, because the capture comes back by itself.
++        if (!isPaused) hidePointer()
+     }
+ 
+     private fun pause(millis: Long) {
+@@ -418,16 +419,7 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+         hostInput.releaseButtons()
+     }
+ 
+-    private fun showPointer() {
+-        pointer.showAt(pointerPosition())
+-        handler.removeCallbacks(hidePointerRunnable)
+-        handler.postDelayed(hidePointerRunnable, POINTER_HIDE_MILLIS)
+-    }
+-
+-    private fun hidePointer() {
+-        handler.removeCallbacks(hidePointerRunnable)
+-        pointer.hide()
+-    }
++    private fun showPointer() = pointer.showAt(pointerPosition())
+ 
+-    private val hidePointerRunnable = Runnable { pointer.hide() }
++    private fun hidePointer() = pointer.hide()
+ }
