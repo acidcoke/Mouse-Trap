@@ -1,0 +1,251 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 21:20:28 +0000
+Subject: [PATCH] add a button that makes the phone visible
+
+
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 1cf9846..bc39b61 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -20,6 +20,7 @@
+         android:maxSdkVersion="30"/>
+ 
+     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
++    <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
+     <uses-permission android:name="android.permission.BLUETOOTH_SCAN"
+         android:usesPermissionFlags="neverForLocation"
+         tools:targetApi="s" />
+diff --git a/app/src/main/java/com/atharok/btremote/ui/app/BtRemoteApp.kt b/app/src/main/java/com/atharok/btremote/ui/app/BtRemoteApp.kt
+index bd3c1cc..7ca1e6b 100644
+--- a/app/src/main/java/com/atharok/btremote/ui/app/BtRemoteApp.kt
++++ b/app/src/main/java/com/atharok/btremote/ui/app/BtRemoteApp.kt
+@@ -167,6 +167,7 @@ fun BtRemoteApp(
+                             isBluetoothServiceRunning = isBluetoothServiceRunning,
+                             isBluetoothHidProfileRegistered = isBluetoothHidProfileRegistered,
+                             bluetoothDeviceHidConnectionState = bluetoothDeviceHidConnectionState,
++                            localDeviceName = appScopeViewModel.localDeviceName,
+                             closeApp = { context.getActivity()?.moveTaskToBack(true) },
+                             navigateToRemoteScreen = {
+                                 navController.navigateTo(AppNavDestination.RemoteDestination.route)
+diff --git a/app/src/main/java/com/atharok/btremote/ui/screens/DevicesSelectionScreen.kt b/app/src/main/java/com/atharok/btremote/ui/screens/DevicesSelectionScreen.kt
+index 43e4f95..6e79069 100644
+--- a/app/src/main/java/com/atharok/btremote/ui/screens/DevicesSelectionScreen.kt
++++ b/app/src/main/java/com/atharok/btremote/ui/screens/DevicesSelectionScreen.kt
+@@ -53,6 +53,7 @@ import com.atharok.btremote.ui.components.BasicOverflowMenu
+ import com.atharok.btremote.ui.components.DefaultElevatedCard
+ import com.atharok.btremote.ui.components.HelpIconButton
+ import com.atharok.btremote.ui.components.LoadingDialog
++import com.atharok.btremote.ui.components.MaterialButton
+ import com.atharok.btremote.ui.components.SettingsIconButton
+ import com.atharok.btremote.ui.components.SimpleDialog
+ import com.atharok.btremote.ui.components.TemplateDialog
+@@ -62,6 +63,7 @@ import com.atharok.btremote.ui.components.TextNormal
+ import com.atharok.btremote.ui.components.TextNormalSecondary
+ import com.atharok.btremote.ui.views.DeviceItemView
+ import com.atharok.btremote.ui.views.DevicesSelectionScreenHelpModalBottomSheet
++import com.atharok.btremote.ui.views.rememberDiscoverableRequest
+ import kotlinx.coroutines.launch
+ import org.koin.androidx.compose.koinViewModel
+ 
+@@ -73,6 +75,7 @@ fun DevicesSelectionScreen(
+     isBluetoothServiceRunning: Boolean,
+     isBluetoothHidProfileRegistered: Boolean,
+     bluetoothDeviceHidConnectionState: DeviceHidConnectionState,
++    localDeviceName: String,
+     closeApp: () -> Unit,
+     navigateToRemoteScreen: (deviceName: String) -> Unit,
+     navigateToDeviceDiscoveryScreen: () -> Unit,
+@@ -94,6 +97,15 @@ fun DevicesSelectionScreen(
+     var deviceToAutoConnect: InternalDevice? by remember { mutableStateOf(null) }
+     var deviceToUnpair: InternalDevice? by remember { mutableStateOf(null) }
+ 
++    val makeDiscoverable = rememberDiscoverableRequest { seconds ->
++        val message = if (seconds > 0) {
++            context.getString(R.string.make_discoverable_done, localDeviceName, seconds / 60)
++        } else {
++            context.getString(R.string.make_discoverable_failed)
++        }
++        coroutineScope.launch { snackbarHostState.showSnackbar(message) }
++    }
++
+     BackHandler(enabled = true, onBack = closeApp)
+ 
+     // If the service isn't started and Bluetooth is enabled, we start the service.
+@@ -118,6 +130,7 @@ fun DevicesSelectionScreen(
+     StatelessDevicesSelectionScreen(
+         snackbarHostState = snackbarHostState,
+         isBluetoothServiceRunning = isBluetoothServiceRunning,
++        makeDiscoverable = makeDiscoverable,
+ 
+         connectDevice = {
+             if(!viewModel.connectDevice(macAddress = it)) {
+@@ -228,6 +241,7 @@ fun DevicesSelectionScreen(
+ private fun StatelessDevicesSelectionScreen(
+     snackbarHostState: SnackbarHostState,
+     isBluetoothServiceRunning: Boolean,
++    makeDiscoverable: () -> Unit,
+ 
+     connectDevice: (String) -> Unit,
+     favoriteDevices: List<DeviceEntity>,
+@@ -259,6 +273,7 @@ private fun StatelessDevicesSelectionScreen(
+             saveFavoriteDevice = saveFavoriteDevice,
+             unpairDevice = onDeviceToUnpairChanged,
+             isBluetoothServiceRunning = isBluetoothServiceRunning,
++            makeDiscoverable = makeDiscoverable,
+             modifier = Modifier,
+             contentPadding = innerPadding
+         )
+@@ -278,6 +293,7 @@ private fun DevicesListView(
+     saveFavoriteDevice: (String) -> Unit,
+     unpairDevice: (InternalDevice) -> Unit,
+     isBluetoothServiceRunning: Boolean,
++    makeDiscoverable: () -> Unit,
+     modifier: Modifier = Modifier,
+     contentPadding: PaddingValues = PaddingValues(0.dp)
+ ) {
+@@ -295,6 +311,17 @@ private fun DevicesListView(
+             )
+         }
+ 
++        item {
++            MaterialButton(
++                onClick = makeDiscoverable,
++                modifier = Modifier
++                    .fillMaxWidth()
++                    .padding(horizontal = dimensionResource(R.dimen.padding_max)),
++                text = stringResource(id = R.string.make_discoverable),
++                icon = AppIcons.Visibility
++            )
++        }
++
+         // Favorite devices
+ 
+         if(favoriteDevices.isNotEmpty()) {
+diff --git a/app/src/main/java/com/atharok/btremote/ui/screens/DistantDevicePairScreen.kt b/app/src/main/java/com/atharok/btremote/ui/screens/DistantDevicePairScreen.kt
+index 5a46dea..b1f684a 100644
+--- a/app/src/main/java/com/atharok/btremote/ui/screens/DistantDevicePairScreen.kt
++++ b/app/src/main/java/com/atharok/btremote/ui/screens/DistantDevicePairScreen.kt
+@@ -1,6 +1,5 @@
+ package com.atharok.btremote.ui.screens
+ 
+-import android.bluetooth.BluetoothAdapter
+ import android.content.Context
+ import android.content.Intent
+ import android.provider.Settings
+@@ -35,6 +34,7 @@ import com.atharok.btremote.ui.components.MaterialOutlinedButton
+ import com.atharok.btremote.ui.components.NavigateUpIconButton
+ import com.atharok.btremote.ui.components.TextMedium
+ import com.atharok.btremote.ui.components.TextNormalSecondary
++import com.atharok.btremote.ui.views.rememberDiscoverableRequest
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.launch
+ 
+@@ -75,7 +75,7 @@ private fun createPages(
+     verticalPadding: Dp
+ ): Array<@Composable () -> Unit> = arrayOf(
+     { Page1(localDeviceName, Modifier.padding(vertical = verticalPadding)) },
+-    { Page2(context, localDeviceName, Modifier.padding(vertical = verticalPadding)) },
++    { Page2(localDeviceName, Modifier.padding(vertical = verticalPadding)) },
+     { Page3(localDeviceName, Modifier.padding(vertical = verticalPadding)) },
+     { Page4(context, Modifier.padding(vertical = verticalPadding)) },
+     { Page5(context, Modifier.padding(vertical = verticalPadding)) }
+@@ -158,7 +158,6 @@ private fun Page1(
+ 
+ @Composable
+ private fun Page2(
+-    context: Context,
+     localDeviceName: String,
+     modifier: Modifier = Modifier
+ ) {
+@@ -170,12 +169,7 @@ private fun Page2(
+         TextNormalSecondary(text = stringResource(id = R.string.pairing_from_a_remote_device_step_1_content_1))
+         TextNormalSecondary(text = stringResource(id = R.string.pairing_from_a_remote_device_step_1_content_2, localDeviceName))
+         MaterialButton(
+-            onClick = {
+-                val enableDiscoverableBtIntent = Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE).apply {
+-                    putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 300)
+-                }
+-                context.startActivity(enableDiscoverableBtIntent)
+-            },
++            onClick = rememberDiscoverableRequest(),
+             modifier = Modifier.fillMaxWidth(),
+             text = stringResource(id = R.string.enabled_bluetooth_visibility),
+             icon = AppIcons.Visibility
+diff --git a/app/src/main/java/com/atharok/btremote/ui/views/DiscoverableRequest.kt b/app/src/main/java/com/atharok/btremote/ui/views/DiscoverableRequest.kt
+new file mode 100644
+index 0000000..b9872d9
+--- /dev/null
++++ b/app/src/main/java/com/atharok/btremote/ui/views/DiscoverableRequest.kt
+@@ -0,0 +1,41 @@
++package com.atharok.btremote.ui.views
++
++import android.Manifest
++import android.bluetooth.BluetoothAdapter
++import android.content.ActivityNotFoundException
++import android.content.Intent
++import androidx.activity.compose.rememberLauncherForActivityResult
++import androidx.activity.result.contract.ActivityResultContracts
++import androidx.compose.runtime.Composable
++
++private const val DISCOVERABLE_SECONDS = 300
++
++/**
++ * Returns a function that asks Android to make this phone visible to other Bluetooth devices.
++ * [onResult] gets how many seconds it is visible, or 0 if the user or Android refused.
++ */
++@Composable
++fun rememberDiscoverableRequest(onResult: (seconds: Int) -> Unit = {}): () -> Unit {
++    val discoverableLauncher = rememberLauncherForActivityResult(
++        contract = ActivityResultContracts.StartActivityForResult(),
++        onResult = { onResult(it.resultCode.coerceAtLeast(0)) } // canceled is 0
++    )
++    val permissionLauncher = rememberLauncherForActivityResult(
++        contract = ActivityResultContracts.RequestPermission(),
++        onResult = { isGranted ->
++            if (isGranted) {
++                val intent = Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE)
++                    .putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, DISCOVERABLE_SECONDS)
++                try {
++                    discoverableLauncher.launch(intent)
++                } catch (_: ActivityNotFoundException) {
++                    onResult(0)
++                }
++            } else {
++                onResult(0)
++            }
++        }
++    )
++    // Calls back right away if the permission is already granted.
++    return { permissionLauncher.launch(Manifest.permission.BLUETOOTH_ADVERTISE) }
++}
+diff --git a/app/src/main/res/values-de/strings.xml b/app/src/main/res/values-de/strings.xml
+index bf08b72..599c56d 100644
+--- a/app/src/main/res/values-de/strings.xml
++++ b/app/src/main/res/values-de/strings.xml
+@@ -222,6 +222,10 @@
+     <string name="no_device_registered">Auf diesem Gerät ist kein Gerät registriert.</string>
+     <string name="more_buttons">Weitere Schaltflächen</string>
+     <string name="use_mouse_navigation_by_default">Standardmäßig Mausnavigation verwenden</string>
++    <string name="make_discoverable">Gerät sichtbar machen</string>
++    <string name="make_discoverable_done">%2$d Minuten lang für andere Geräte sichtbar als „%1$s“.</string>
++    <string name="make_discoverable_failed">Android hat das Handy nicht sichtbar gemacht.</string>
++
+     <string name="mouse_trap">Mouse Trap</string>
+     <string name="mouse_trap_open_remote">Klassische Fernbedienung</string>
+     <string name="mouse_trap_description">Schließ eine Maus und eine Tastatur ans Handy an. Solange sie gefangen sind, gehen alle Eingaben an das verbundene Gerät. %1$s fängt sie und gibt sie wieder frei.</string>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 676c260..3b443a0 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -331,6 +331,10 @@
+     <string name="kotlin_serialization_id" translatable="false">org.jetbrains.kotlinx:kotlinx-serialization-json</string>
+     <string name="kotlin_serialization_url" translatable="false">https://github.com/Kotlin/kotlinx.serialization</string>
+ 
++    <string name="make_discoverable">Make this phone visible</string>
++    <string name="make_discoverable_done">Visible to other devices as \"%1$s\" for %2$d minutes.</string>
++    <string name="make_discoverable_failed">Android didn\'t make the phone visible.</string>
++
+     <string name="mouse_trap">Mouse Trap</string>
+     <string name="mouse_trap_open_remote">Classic remote</string>
+     <string name="mouse_trap_description">Connect a mouse and keyboard to the phone. While they are trapped, all their input goes to the connected device. Press %1$s to trap and release them.</string>

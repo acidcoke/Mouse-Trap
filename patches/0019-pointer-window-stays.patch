@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 16:18:16 +0000
+Subject: [PATCH] Move the own pointer without moving its window
+
+Every step of the mouse moved the window of the pointer, so Android
+rearranged all windows up to 120 times a second, and updated the list of
+windows for accessibility services each time.
+
+diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/MouseOverlays.kt b/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/MouseOverlays.kt
+index a7a4098..aad9426 100644
+--- a/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/MouseOverlays.kt
++++ b/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/MouseOverlays.kt
+@@ -14,6 +14,7 @@ import android.view.MotionEvent
+ import android.view.PointerIcon
+ import android.view.View
+ import android.view.WindowManager
++import android.widget.FrameLayout
+ import android.window.OnBackInvokedCallback
+ import android.window.OnBackInvokedDispatcher
+ 
+@@ -153,50 +154,54 @@ private const val DOT_RADIUS_DP = 3.5f
+  * The mouse pointer drawn on the phone: a circle with a dot, like AssistiveTouch on iOS. The dot
+  * marks where the touch lands; while a button is held, the circle shrinks and darkens like a
+  * finger pressing down. Touches go through it.
++ *
++ * The window covers the screen and stays where it is, only the circle in it moves. Moving a window
++ * makes Android rearrange all windows, which is far too much work for every step of a mouse.
+  */
+ @SuppressLint("ViewConstructor")
+-internal class PointerOverlay(context: Context, private val windowManager: WindowManager) : View(context) {
+-
+-    var isTouching = false
+-        set(value) {
+-            if (field == value) return
+-            field = value
+-            invalidate()
+-        }
+-
+-    private val scale = resources.displayMetrics.density
+-    private val size = (POINTER_SIZE_DP * scale).toInt()
+-    private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
+-    private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
++internal class PointerOverlay(context: Context, private val windowManager: WindowManager) : FrameLayout(context) {
+ 
++    private val circle = PointerCircle(context)
+     private val params = overlayParams(
+-        size,
+-        size,
++        WindowManager.LayoutParams.MATCH_PARENT,
++        WindowManager.LayoutParams.MATCH_PARENT,
+         WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+     )
+-    private var isShown = false
+-    private var isMoveScheduled = false
++    private var isAdded = false
++
++    var isTouching: Boolean by circle::isTouching
++
++    init {
++        clipChildren = false // the circle may stick out at the edge
++        addView(circle, LayoutParams(circle.size, circle.size))
++    }
+ 
+     fun showAt(position: Point) {
+-        params.x = position.x - size / 2
+-        params.y = position.y - size / 2
+-        if (!isShown) {
+-            isShown = windowManager.addOverlay(this, params)
+-        } else if (!isMoveScheduled) { // a mouse reports far more often than the screen refreshes
+-            isMoveScheduled = true
+-            postOnAnimation {
+-                isMoveScheduled = false
+-                if (isShown) windowManager.updateViewLayout(this, params)
+-            }
+-        }
++        circle.translationX = position.x - circle.size / 2f
++        circle.translationY = position.y - circle.size / 2f
++        if (!isAdded) isAdded = windowManager.addOverlay(this, params)
+     }
+ 
+     fun hide() {
+-        if (!isShown) return
+-        isShown = false
+-        isMoveScheduled = false
++        if (!isAdded) return
++        isAdded = false
+         windowManager.removeViewImmediate(this)
+     }
++}
++
++private class PointerCircle(context: Context) : View(context) {
++
++    var isTouching = false
++        set(value) {
++            if (field == value) return
++            field = value
++            invalidate()
++        }
++
++    private val scale = resources.displayMetrics.density
++    val size = (POINTER_SIZE_DP * scale).toInt()
++    private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
++    private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+ 
+     override fun onDraw(canvas: Canvas) {
+         val center = size / 2f

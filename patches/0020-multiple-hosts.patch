@@ -1,0 +1,2527 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: holi <oliver@hinzmann.xyz>
+Date: Mon, 28 Dec 2026 18:14:59 +0100
+Subject: [PATCH] switch between several hosts
+
+Replaces the Bluetooth LE code with one that keeps several hosts connected.
+The trap key goes from the phone to each of them and back. Mouse movement is
+sent as 16-bit values, so hosts have to be paired again.
+
+diff --git a/app/src/main/java/com/atharok/btremote/common/extensions/BluetoothDevice.kt b/app/src/main/java/com/atharok/btremote/common/extensions/BluetoothDevice.kt
+index 37d6f1b..0f19239 100644
+--- a/app/src/main/java/com/atharok/btremote/common/extensions/BluetoothDevice.kt
++++ b/app/src/main/java/com/atharok/btremote/common/extensions/BluetoothDevice.kt
+@@ -2,14 +2,6 @@ package com.atharok.btremote.common.extensions
+ 
+ import android.bluetooth.BluetoothDevice
+ 
+-/** Hidden in the public API like [unpair]; null if it can't be found out. */
+-fun BluetoothDevice.isEncrypted(): Boolean? = try {
+-    this::class.java.getMethod("isEncrypted").invoke(this) as Boolean
+-} catch (e: Exception) {
+-    e.printStackTrace()
+-    null
+-}
+-
+ fun BluetoothDevice.unpair(): Boolean = try {
+     javaClass.getMethod("removeBond").invoke(this)
+     true
+diff --git a/app/src/main/java/com/atharok/btremote/common/injections/Modules.kt b/app/src/main/java/com/atharok/btremote/common/injections/Modules.kt
+index b1df894..5591890 100644
+--- a/app/src/main/java/com/atharok/btremote/common/injections/Modules.kt
++++ b/app/src/main/java/com/atharok/btremote/common/injections/Modules.kt
+@@ -4,10 +4,9 @@ import android.bluetooth.BluetoothManager
+ import android.content.Context
+ import android.hardware.SensorManager
+ import android.hardware.display.DisplayManager
++import com.atharok.btremote.data.bluetooth.BluetoothLeHidCore
+ import com.atharok.btremote.data.bluetooth.BluetoothLocalData
+ import com.atharok.btremote.data.bluetooth.BluetoothStatus
+-import com.atharok.btremote.data.bluetooth.ble.BleHidPeripheral
+-import com.atharok.btremote.data.bluetooth.ble.BleHosts
+ import com.atharok.btremote.data.dataStore.SettingsDataStore
+ import com.atharok.btremote.data.repositories.BluetoothRepositoryImpl
+ import com.atharok.btremote.data.repositories.DataStoreRepositoryImpl
+@@ -224,7 +223,7 @@ private val repositoryModule: Module = module {
+         BluetoothRepositoryImpl(
+             bluetoothStatus = get<BluetoothStatus>(),
+             bluetoothLocalData = get<BluetoothLocalData>(),
+-            bleHidPeripheral = get<BleHidPeripheral>()
++            bluetoothLeHidCore = get<BluetoothLeHidCore>()
+         )
+     }
+ 
+@@ -253,17 +252,14 @@ private val dataModule: Module = module {
+         BluetoothLocalData(
+             context = androidContext(),
+             adapter = get<BluetoothManager>().adapter,
+-            bleHosts = get<BleHosts>()
++            isKnownHost = get<BluetoothLeHidCore>()::isKnownHost
+         )
+     }
+ 
+-    single { BleHosts(androidContext()) }
+-
+     single {
+-        BleHidPeripheral(
++        BluetoothLeHidCore(
+             context = androidContext(),
+-            bluetoothManager = get<BluetoothManager>(),
+-            hosts = get<BleHosts>()
++            bluetoothManager = get<BluetoothManager>()
+         )
+     }
+ 
+diff --git a/app/src/main/java/com/atharok/btremote/common/utils/BluetoothPermissionsUtils.kt b/app/src/main/java/com/atharok/btremote/common/utils/BluetoothPermissionsUtils.kt
+index ee01626..52bc892 100644
+--- a/app/src/main/java/com/atharok/btremote/common/utils/BluetoothPermissionsUtils.kt
++++ b/app/src/main/java/com/atharok/btremote/common/utils/BluetoothPermissionsUtils.kt
+@@ -30,3 +30,6 @@ fun arePermissionsGranted(permissions: Map<String, Boolean>): Boolean {
+ 
+ fun checkBluetoothConnectPermission(context: Context): Boolean =
+     ActivityCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
++
++fun checkBluetoothAdvertisePermission(context: Context): Boolean =
++    ActivityCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_ADVERTISE) == PackageManager.PERMISSION_GRANTED
+diff --git a/app/src/main/java/com/atharok/btremote/common/utils/Constants.kt b/app/src/main/java/com/atharok/btremote/common/utils/Constants.kt
+index b19f3cd..446f482 100644
+--- a/app/src/main/java/com/atharok/btremote/common/utils/Constants.kt
++++ b/app/src/main/java/com/atharok/btremote/common/utils/Constants.kt
+@@ -112,11 +112,16 @@ val bluetoothHidDescriptor = byteArrayOf(
+     0x05.toByte(), 0x01.toByte(),                    //     Usage Page (Generic Desktop)
+     0x09.toByte(), 0x30.toByte(),                    //     Usage (X)
+     0x09.toByte(), 0x31.toByte(),                    //     Usage (Y)
++    0x16.toByte(), 0x01.toByte(), 0x80.toByte(),     //     Logical Minimum (-32767)
++    0x26.toByte(), 0xFF.toByte(), 0x7F.toByte(),     //     Logical Maximum (32767)
++    0x75.toByte(), 0x10.toByte(),                    //     Report Size (16)
++    0x95.toByte(), 0x02.toByte(),                    //     Report Count (2)
++    0x81.toByte(), 0x06.toByte(),                    //     Input (Data,Variable,Relative)
+     0x09.toByte(), 0x38.toByte(),                    //     Usage (Wheel)
+     0x15.toByte(), 0x81.toByte(),                    //     Logical Minimum (-127)
+     0x25.toByte(), 0x7F.toByte(),                    //     Logical Maximum (127)
+     0x75.toByte(), 0x08.toByte(),                    //     Report Size (8)
+-    0x95.toByte(), 0x03.toByte(),                    //     Report Count (3)
++    0x95.toByte(), 0x01.toByte(),                    //     Report Count (1)
+     0x81.toByte(), 0x06.toByte(),                    //     Input (Data,Variable,Relative)
+     0xC0.toByte(),                                   //   End Collection
+     0xC0.toByte()                                    // End Collection
+diff --git a/app/src/main/java/com/atharok/btremote/common/utils/MouseReport.kt b/app/src/main/java/com/atharok/btremote/common/utils/MouseReport.kt
+new file mode 100644
+index 0000000..975a731
+--- /dev/null
++++ b/app/src/main/java/com/atharok/btremote/common/utils/MouseReport.kt
+@@ -0,0 +1,17 @@
++package com.atharok.btremote.common.utils
++
++// Largest movement and wheel step one mouse report can hold, as declared in bluetoothHidDescriptor.
++const val MOUSE_REPORT_MAX_MOVE = 32767
++const val MOUSE_REPORT_MAX_WHEEL = 127
++
++/** Builds a mouse report: buttons, X and Y (16 bits each, little endian), wheel (8 bits). */
++fun mouseReport(buttons: Int, x: Int = 0, y: Int = 0, wheel: Int = 0): ByteArray {
++    val dx = x.coerceIn(-MOUSE_REPORT_MAX_MOVE, MOUSE_REPORT_MAX_MOVE)
++    val dy = y.coerceIn(-MOUSE_REPORT_MAX_MOVE, MOUSE_REPORT_MAX_MOVE)
++    return byteArrayOf(
++        buttons.toByte(),
++        dx.toByte(), (dx shr 8).toByte(),
++        dy.toByte(), (dy shr 8).toByte(),
++        wheel.coerceIn(-MOUSE_REPORT_MAX_WHEEL, MOUSE_REPORT_MAX_WHEEL).toByte()
++    )
++}
+diff --git a/app/src/main/java/com/atharok/btremote/data/bluetooth/BluetoothLeHidCore.kt b/app/src/main/java/com/atharok/btremote/data/bluetooth/BluetoothLeHidCore.kt
+new file mode 100644
+index 0000000..c4596e1
+--- /dev/null
++++ b/app/src/main/java/com/atharok/btremote/data/bluetooth/BluetoothLeHidCore.kt
+@@ -0,0 +1,636 @@
++package com.atharok.btremote.data.bluetooth
++
++import android.annotation.SuppressLint
++import android.bluetooth.BluetoothAdapter
++import android.bluetooth.BluetoothDevice
++import android.bluetooth.BluetoothGatt
++import android.bluetooth.BluetoothGattCallback
++import android.bluetooth.BluetoothGattCharacteristic
++import android.bluetooth.BluetoothGattDescriptor
++import android.bluetooth.BluetoothGattServer
++import android.bluetooth.BluetoothGattServerCallback
++import android.bluetooth.BluetoothGattService
++import android.bluetooth.BluetoothManager
++import android.bluetooth.BluetoothProfile
++import android.bluetooth.BluetoothStatusCodes
++import android.bluetooth.le.AdvertiseCallback
++import android.bluetooth.le.AdvertiseData
++import android.bluetooth.le.AdvertiseSettings
++import android.content.BroadcastReceiver
++import android.content.Context
++import android.content.Intent
++import android.content.IntentFilter
++import android.os.BatteryManager
++import android.os.ParcelUuid
++import android.os.SystemClock
++import android.util.Log
++import androidx.annotation.Keep
++import androidx.core.content.IntentCompat
++import com.atharok.btremote.common.utils.KEYBOARD_REPORT_ID
++import com.atharok.btremote.common.utils.MOUSE_REPORT_ID
++import com.atharok.btremote.common.utils.REMOTE_REPORT_ID
++import com.atharok.btremote.common.utils.bluetoothHidDescriptor
++import com.atharok.btremote.common.utils.checkBluetoothAdvertisePermission
++import com.atharok.btremote.common.utils.checkBluetoothConnectPermission
++import com.atharok.btremote.domain.entities.BleStatus
++import com.atharok.btremote.domain.entities.ConnectedHost
++import com.atharok.btremote.domain.entities.DeviceHidConnectionState
++import com.atharok.btremote.domain.entities.remoteInput.keyboard.virtualKeyboard.VirtualKeyboardLayout
++import kotlinx.coroutines.flow.MutableSharedFlow
++import kotlinx.coroutines.flow.MutableStateFlow
++import kotlinx.coroutines.flow.SharedFlow
++import kotlinx.coroutines.flow.StateFlow
++import java.util.UUID
++
++/**
++ * HID over GATT: the phone advertises itself as a Bluetooth LE keyboard and mouse and the host
++ * connects to it. The phone can't open the connection itself, it can only wait for the host.
++ */
++@SuppressLint("MissingPermission") // checked in start(), nothing runs without it
++class BluetoothLeHidCore(
++    private val context: Context,
++    private val bluetoothManager: BluetoothManager
++) {
++    private val _isServiceRunning = MutableStateFlow(false)
++    val isServiceRunning: StateFlow<Boolean> = _isServiceRunning
++
++    private val _status = MutableStateFlow<BleStatus>(BleStatus.Off)
++    val status: StateFlow<BleStatus> = _status
++
++    private val _connectionState = MutableStateFlow(DeviceHidConnectionState())
++    val connectionState: StateFlow<DeviceHidConnectionState> = _connectionState
++
++    private val _connectedHosts = MutableStateFlow<List<ConnectedHost>>(emptyList())
++    val connectedHosts: StateFlow<List<ConnectedHost>> = _connectedHosts
++
++    private val _trappedHostLost = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
++    val trappedHostLost: SharedFlow<Unit> = _trappedHostLost
++
++    private val lock = Any()
++    private val preferences by lazy { context.getSharedPreferences("le_hid_hosts", Context.MODE_PRIVATE) }
++
++    private var gattServer: BluetoothGattServer? = null
++    private val servicesToAdd = ArrayDeque<BluetoothGattService>()
++    private var reports: Map<Int, BluetoothGattCharacteristic> = emptyMap()
++    private var areServicesAdded = false
++    private var shouldAdvertise = false
++    private var advertising: Advertising? = null
++
++    private inner class Host(val device: BluetoothDevice) {
++        val name: String = device.name ?: device.address
++        val queue = LeReportQueue({ SystemClock.elapsedRealtime() }, { id, bytes -> notifyHost(this, id, bytes) })
++        var gatt: BluetoothGatt? = null // only used to ask for a connection interval
++        var intervalRequests = 0
++        @Volatile var isConnected = true
++    }
++
++    private val cycle = HostCycle<Host>()
++
++    /** The host that gets the input, as [cycle] says. Kept here so sending needs no lock. */
++    @Volatile private var activeHost: Host? = null
++
++    private fun findHost(device: BluetoothDevice): Host? = cycle.hosts.firstOrNull { it.device == device }
++
++    // ---- Start / stop ----
++
++    /** Also makes the phone visible again after [disconnect]. */
++    fun start() {
++        synchronized(lock) {
++            _isServiceRunning.value = true
++            if (gattServer != null) {
++                connect() // does nothing while the services are still being added
++                return
++            }
++            val server = if (checkBluetoothConnectPermission(context) && checkBluetoothAdvertisePermission(context)) {
++                bluetoothManager.openGattServer(context, serverCallback)
++            } else null
++            if (server == null) {
++                _status.value = if (bluetoothManager.adapter?.isEnabled == true) BleStatus.Unsupported else BleStatus.Off
++                return
++            }
++            gattServer = server
++            val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
++            filter.addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
++            context.registerReceiver(bluetoothStateReceiver, filter)
++            servicesToAdd.clear()
++            servicesToAdd.addAll(listOf(createHidService(), createDeviceInformationService(), createBatteryService()))
++            addNextService()
++        }
++    }
++
++    /**
++     * Keeps the services registered. If they vanished while the host is connected, the host would
++     * forget that the phone is a mouse and never connect to it again.
++     */
++    fun stop() {
++        synchronized(lock) {
++            disconnect()
++            if (!areServicesAdded) closeServer()
++            _isServiceRunning.value = false
++        }
++    }
++
++    private fun closeServer() {
++        val server = gattServer ?: return
++        context.unregisterReceiver(bluetoothStateReceiver)
++        server.close()
++        gattServer = null
++        areServicesAdded = false
++        servicesToAdd.clear()
++    }
++
++    // The services don't survive turning Bluetooth off, so they have to be registered again.
++    private val bluetoothStateReceiver = object : BroadcastReceiver() {
++        override fun onReceive(context: Context, intent: Intent) {
++            if (intent.action == BluetoothDevice.ACTION_BOND_STATE_CHANGED) {
++                val device = IntentCompat.getParcelableExtra(
++                    intent, BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java
++                ) ?: return
++                onBondChanged(device, intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR))
++                return
++            }
++            val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
++            if (state != BluetoothAdapter.STATE_TURNING_OFF && state != BluetoothAdapter.STATE_OFF) return
++            synchronized(lock) {
++                stop()
++                closeServer()
++            }
++        }
++    }
++
++    private fun onServiceRefused() {
++        closeServer() // so that the next start tries again
++        _status.value = BleStatus.Unsupported
++    }
++
++    private fun addNextService() {
++        val service = servicesToAdd.removeFirstOrNull()
++        if (service == null) {
++            Log.i(TAG, "HID over GATT registered")
++            areServicesAdded = true
++            if (_isServiceRunning.value) connect()
++        } else if (gattServer?.addService(service) != true) {
++            Log.e(TAG, "Can't add service ${service.uuid}")
++            onServiceRefused()
++        }
++    }
++
++    // ---- Connection ----
++
++    /** Makes the phone visible to the hosts, which then connect. */
++    private fun connect() {
++        synchronized(lock) {
++            if (!areServicesAdded) return
++            shouldAdvertise = true
++            bluetoothManager.getConnectedDevices(BluetoothProfile.GATT_SERVER).filter { isKnownHost(it) }.forEach { onHostReady(it) }
++            updateAdvertising()
++        }
++    }
++
++    /** Disconnects all hosts. Also stops advertising, otherwise they would connect again right away. */
++    fun disconnect() {
++        synchronized(lock) {
++            shouldAdvertise = false
++            updateAdvertising()
++            cycle.hosts.forEach {
++                onHostGone(it)
++                gattServer?.cancelConnection(it.device)
++            }
++        }
++    }
++
++    private fun onHostReady(device: BluetoothDevice) {
++        if (findHost(device) != null) return
++        val host = Host(device)
++        cycle.add(host)
++        Log.i(TAG, "Host ready, ${cycle.hosts.size} connected")
++        host.gatt = device.connectGatt(context, false, PriorityCallback(host), BluetoothDevice.TRANSPORT_LE)
++        onHostsChanged()
++        updateAdvertising()
++    }
++
++    private fun onHostGone(host: Host) {
++        host.isConnected = false
++        val isTrappedHostLost = cycle.remove(host)
++        Log.i(TAG, "Host gone, ${cycle.hosts.size} connected")
++        // Android only drops the link if the last app using it disconnects. Closing isn't enough, so
++        // that is left to the callback.
++        host.gatt?.disconnect()
++        host.gatt = null
++        host.queue.clear()
++        onHostsChanged()
++        updateAdvertising()
++        if (isTrappedHostLost) _trappedHostLost.tryEmit(Unit)
++    }
++
++    private fun onHostsChanged() {
++        val previous = activeHost
++        val active = cycle.active
++        if (active !== previous) {
++            activeHost = active
++            active?.intervalRequests = 0
++            previous?.let { requestPriority(it) }
++            active?.let { requestPriority(it) }
++        }
++        val shown = active ?: cycle.selected
++        _connectionState.value =
++            if (shown == null) DeviceHidConnectionState()
++            else DeviceHidConnectionState(BluetoothProfile.STATE_CONNECTED, shown.name)
++        updateStatus()
++        _connectedHosts.value = cycle.hosts.map { ConnectedHost(it.device.address, it.name, it === cycle.selected) }
++    }
++
++    /** The active host gets a short interval. The others a longer one, to leave it more air time. */
++    private fun requestPriority(host: Host) {
++        host.gatt?.requestConnectionPriority(
++            if (host === activeHost) BluetoothGatt.CONNECTION_PRIORITY_HIGH else BluetoothGatt.CONNECTION_PRIORITY_BALANCED
++        )
++    }
++
++    private inner class PriorityCallback(private val host: Host) : BluetoothGattCallback() {
++        override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
++            if (newState == BluetoothProfile.STATE_CONNECTED) {
++                synchronized(lock) { requestPriority(host) }
++            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
++                Log.i(TAG, "Link released, status $status")
++                gatt.close()
++            }
++        }
++
++        /**
++         * Hidden in the SDK but called by Android. Windows raises the interval to 60 ms a few seconds
++         * after connecting, which makes the pointer lag, so the short one is requested again.
++         */
++        @Keep
++        @Suppress("unused")
++        fun onConnectionUpdated(gatt: BluetoothGatt, interval: Int, latency: Int, timeout: Int, status: Int) {
++            synchronized(lock) {
++                val isActive = host === activeHost
++                Log.i(TAG, "Connection interval ${interval * 1.25f} ms, latency $latency, status $status, active $isActive")
++                if (!isActive || interval <= MAX_INTERVAL || host.intervalRequests >= MAX_INTERVAL_REQUESTS) return
++                host.intervalRequests++
++                requestPriority(host)
++            }
++        }
++    }
++
++    // ---- Choosing the host ----
++
++    fun selectHost(address: String) {
++        synchronized(lock) {
++            cycle.select(cycle.hosts.firstOrNull { it.device.address == address } ?: return)
++            onHostsChanged()
++        }
++    }
++
++    fun startTrap(): String? {
++        synchronized(lock) {
++            cycle.start()
++            onHostsChanged()
++            return if (cycle.hosts.size > 1) cycle.active?.name else null
++        }
++    }
++
++    fun selectNextHost(): String? {
++        synchronized(lock) {
++            val host = cycle.next() ?: return null
++            onHostsChanged()
++            return host.name
++        }
++    }
++
++    fun endTrap() {
++        synchronized(lock) {
++            cycle.end()
++            onHostsChanged()
++        }
++    }
++
++    fun isTrappedHostLost(): Boolean = synchronized(lock) { cycle.isTrappedHostLost }
++
++    // ---- Subscriptions ----
++
++    // A paired host subscribes to the reports once and expects the phone to remember it.
++    private fun subscriptions(device: BluetoothDevice): Set<String> =
++        preferences.getStringSet(device.address, null) ?: emptySet()
++
++    private fun forgetSubscriptions(device: BluetoothDevice) {
++        preferences.edit().remove(device.address).apply()
++    }
++
++    /**
++     * Subscriptions belong to a pairing. If old ones are left when a host is paired again, it finds
++     * itself subscribed already and doesn't subscribe again, so it has to be picked up here.
++     */
++    private fun onBondChanged(device: BluetoothDevice, bondState: Int) {
++        synchronized(lock) {
++            if (bondState == BluetoothDevice.BOND_NONE) {
++                forgetSubscriptions(device)
++                // After a manual disconnect the phone isn't visible. With no host left that could be
++                // connected again, the next thing can only be to pair one.
++                val isAnyHostLeft = bluetoothManager.adapter?.bondedDevices.orEmpty().any { isKnownHost(it) }
++                if (_isServiceRunning.value && !isAnyHostLeft) connect() else updateAdvertising()
++            } else if (bondState == BluetoothDevice.BOND_BONDED && areServicesAdded && shouldAdvertise) {
++                val isConnected = device in bluetoothManager.getConnectedDevices(BluetoothProfile.GATT_SERVER)
++                Log.i(TAG, "Paired, connected $isConnected, subscribed ${subscriptions(device).isNotEmpty()}")
++                if (isConnected && isKnownHost(device)) onHostReady(device)
++            }
++        }
++    }
++
++    /** Whether the paired [device] has used the phone as a mouse and keyboard. */
++    fun isKnownHost(device: BluetoothDevice) =
++        device.bondState == BluetoothDevice.BOND_BONDED && subscriptions(device).isNotEmpty()
++
++    private fun setSubscribed(device: BluetoothDevice, reportId: Int, isSubscribed: Boolean) {
++        val id = reportId.toString()
++        val ids = if (isSubscribed) subscriptions(device) + id else subscriptions(device) - id
++        preferences.edit().putStringSet(device.address, ids).apply()
++        if (isSubscribed) onHostReady(device)
++        else if (ids.isEmpty()) findHost(device)?.let { onHostGone(it) }
++    }
++
++    // ---- Advertising ----
++
++    private inner class Advertising(val mode: Int) : AdvertiseCallback() {
++        override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
++            Log.i(TAG, "Advertising, mode $mode")
++        }
++
++        override fun onStartFailure(errorCode: Int) {
++            Log.e(TAG, "Can't advertise: $errorCode")
++            synchronized(lock) {
++                if (advertising !== this) return
++                advertising = null
++                // With a host connected the app still works, only others can't join.
++                if (cycle.hosts.isEmpty()) _status.value = BleStatus.Failed(errorCode)
++            }
++        }
++    }
++
++    /**
++     * The phone stays visible while hosts are connected, so others can join. It advertises less often
++     * then to leave more air time to the mouse, unless a paired host is missing: computers only listen
++     * now and then for a device they know, for example after waking up, and shouldn't miss it.
++     */
++    private fun updateAdvertising() {
++        val mode = when {
++            !shouldAdvertise -> null
++            cycle.hosts.isEmpty() || isPairedHostMissing() -> AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY
++            else -> AdvertiseSettings.ADVERTISE_MODE_BALANCED
++        }
++        if (mode != advertising?.mode) {
++            advertising?.let { bluetoothManager.adapter?.bluetoothLeAdvertiser?.stopAdvertising(it) }
++            advertising = null
++            if (mode != null) startAdvertising(mode)
++        }
++        updateStatus()
++    }
++
++    private fun updateStatus() {
++        val host = activeHost ?: cycle.selected
++        _status.value = when {
++            host != null -> BleStatus.Connected(host.name)
++            advertising != null -> BleStatus.Visible
++            else -> BleStatus.Off
++        }
++    }
++
++    private fun isPairedHostMissing(): Boolean =
++        bluetoothManager.adapter?.bondedDevices.orEmpty().any { isKnownHost(it) && findHost(it) == null }
++
++    private fun startAdvertising(mode: Int) {
++        val adapter = bluetoothManager.adapter ?: return
++        val advertiser = adapter.bluetoothLeAdvertiser ?: return
++        val settings = AdvertiseSettings.Builder()
++            .setAdvertiseMode(mode)
++            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
++            .setConnectable(true)
++            .build()
++        val data = AdvertiseData.Builder().addServiceUuid(ParcelUuid(HID_SERVICE)).build()
++        // A name that doesn't fit would make advertising fail. The host can still read it once connected.
++        val nameLength = adapter.name?.toByteArray()?.size ?: 0
++        val scanResponse = AdvertiseData.Builder().setIncludeDeviceName(nameLength in 1..MAX_NAME_LENGTH).build()
++        val callback = Advertising(mode)
++        advertising = callback
++        advertiser.startAdvertising(settings, data, scanResponse, callback)
++    }
++
++    // ---- GATT server ----
++
++    private val serverCallback = object : BluetoothGattServerCallback() {
++
++        override fun onServiceAdded(status: Int, service: BluetoothGattService) {
++            synchronized(lock) {
++                if (gattServer == null) return
++                if (status == BluetoothGatt.GATT_SUCCESS) {
++                    addNextService()
++                } else {
++                    Log.e(TAG, "Service ${service.uuid} refused: $status")
++                    onServiceRefused()
++                }
++            }
++        }
++
++        // Also called for LE devices that have nothing to do with HID, such as a watch.
++        override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
++            synchronized(lock) {
++                if (!areServicesAdded) return
++                if (newState == BluetoothProfile.STATE_CONNECTED) {
++                    // Not paired (any more), so what it once subscribed to doesn't count.
++                    if (device.bondState == BluetoothDevice.BOND_NONE) forgetSubscriptions(device)
++                    if (shouldAdvertise && isKnownHost(device)) onHostReady(device)
++                } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
++                    findHost(device)?.let { onHostGone(it) }
++                }
++            }
++        }
++
++        override fun onCharacteristicReadRequest(
++            device: BluetoothDevice, requestId: Int, offset: Int, characteristic: BluetoothGattCharacteristic
++        ) {
++            val reportId = reportId(characteristic)
++            val value = when {
++                reportId != null -> ByteArray(REPORT_SIZES.getValue(reportId))
++                characteristic.uuid == REPORT_MAP -> bluetoothHidDescriptor
++                characteristic.uuid == HID_INFORMATION -> HID_INFORMATION_VALUE
++                characteristic.uuid == PNP_ID -> PNP_ID_VALUE
++                characteristic.uuid == BATTERY_LEVEL -> byteArrayOf(batteryLevel())
++                else -> null
++            }
++            respond(device, requestId, offset, value)
++        }
++
++        override fun onCharacteristicWriteRequest(
++            device: BluetoothDevice, requestId: Int, characteristic: BluetoothGattCharacteristic,
++            preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray?
++        ) {
++            // The HID control point only tells that the host sleeps or wakes up.
++            if (responseNeeded) respond(device, requestId, 0, ByteArray(0))
++        }
++
++        override fun onDescriptorReadRequest(
++            device: BluetoothDevice, requestId: Int, offset: Int, descriptor: BluetoothGattDescriptor
++        ) {
++            val reportId = reportId(descriptor.characteristic)
++            val value = when {
++                reportId == null -> null
++                descriptor.uuid == REPORT_REFERENCE -> byteArrayOf(reportId.toByte(), INPUT_REPORT)
++                descriptor.uuid == CLIENT_CONFIGURATION ->
++                    if (reportId.toString() in subscriptions(device)) BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
++                    else BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
++                else -> null
++            }
++            respond(device, requestId, offset, value)
++        }
++
++        override fun onDescriptorWriteRequest(
++            device: BluetoothDevice, requestId: Int, descriptor: BluetoothGattDescriptor,
++            preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray?
++        ) {
++            val reportId = reportId(descriptor.characteristic)
++            if (reportId == null || descriptor.uuid != CLIENT_CONFIGURATION || value?.size != 2) {
++                if (responseNeeded) respond(device, requestId, 0, null)
++                return
++            }
++            if (responseNeeded) respond(device, requestId, 0, ByteArray(0))
++            synchronized(lock) {
++                if (gattServer != null) setSubscribed(device, reportId, value[0].toInt() and 1 != 0)
++            }
++        }
++
++        override fun onNotificationSent(device: BluetoothDevice, status: Int) {
++            synchronized(lock) { findHost(device) }?.queue?.onSent()
++        }
++    }
++
++    private fun respond(device: BluetoothDevice, requestId: Int, offset: Int, value: ByteArray?) {
++        val server = gattServer ?: return
++        when {
++            value == null -> server.sendResponse(device, requestId, BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED, offset, null)
++            offset > value.size -> server.sendResponse(device, requestId, BluetoothGatt.GATT_INVALID_OFFSET, offset, null)
++            else -> server.sendResponse(
++                device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value.copyOfRange(offset, value.size)
++            )
++        }
++    }
++
++    /** The reports share one UUID, the instance id tells them apart. */
++    private fun reportId(characteristic: BluetoothGattCharacteristic): Int? =
++        if (characteristic.uuid != REPORT) null
++        else reports.entries.firstOrNull { it.value.instanceId == characteristic.instanceId }?.key
++
++    // ---- Services ----
++
++    private fun createHidService(): BluetoothGattService {
++        val service = BluetoothGattService(HID_SERVICE, BluetoothGattService.SERVICE_TYPE_PRIMARY)
++        service.addCharacteristic(encryptedReadCharacteristic(HID_INFORMATION))
++        service.addCharacteristic(encryptedReadCharacteristic(REPORT_MAP))
++        service.addCharacteristic(
++            BluetoothGattCharacteristic(
++                HID_CONTROL_POINT,
++                BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
++                BluetoothGattCharacteristic.PERMISSION_WRITE_ENCRYPTED
++            )
++        )
++        reports = REPORT_SIZES.keys.associateWith { createReportCharacteristic() }
++        reports.values.forEach { service.addCharacteristic(it) }
++        return service
++    }
++
++    private fun createReportCharacteristic(): BluetoothGattCharacteristic {
++        val report = encryptedReadCharacteristic(REPORT, BluetoothGattCharacteristic.PROPERTY_NOTIFY)
++        report.addDescriptor(
++            BluetoothGattDescriptor(
++                CLIENT_CONFIGURATION,
++                BluetoothGattDescriptor.PERMISSION_READ_ENCRYPTED or BluetoothGattDescriptor.PERMISSION_WRITE_ENCRYPTED
++            )
++        )
++        report.addDescriptor(BluetoothGattDescriptor(REPORT_REFERENCE, BluetoothGattDescriptor.PERMISSION_READ_ENCRYPTED))
++        return report
++    }
++
++    private fun createDeviceInformationService(): BluetoothGattService {
++        val service = BluetoothGattService(DEVICE_INFORMATION_SERVICE, BluetoothGattService.SERVICE_TYPE_PRIMARY)
++        service.addCharacteristic(encryptedReadCharacteristic(PNP_ID))
++        return service
++    }
++
++    private fun createBatteryService(): BluetoothGattService {
++        val service = BluetoothGattService(BATTERY_SERVICE, BluetoothGattService.SERVICE_TYPE_PRIMARY)
++        service.addCharacteristic(encryptedReadCharacteristic(BATTERY_LEVEL))
++        return service
++    }
++
++    private fun encryptedReadCharacteristic(uuid: UUID, extraProperties: Int = 0) = BluetoothGattCharacteristic(
++        uuid,
++        BluetoothGattCharacteristic.PROPERTY_READ or extraProperties,
++        BluetoothGattCharacteristic.PERMISSION_READ_ENCRYPTED
++    )
++
++    private fun batteryLevel(): Byte =
++        context.getSystemService(BatteryManager::class.java)
++            .getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY).coerceIn(0, 100).toByte()
++
++    // ---- Send Report ----
++
++    fun sendReport(id: Int, bytes: ByteArray): Boolean {
++        return sendReport(activeHost ?: return false, id, bytes)
++    }
++
++    private fun sendReport(host: Host, id: Int, bytes: ByteArray): Boolean {
++        if (!host.isConnected || id !in REPORT_SIZES) return false
++        host.queue.offer(id, bytes)
++        return true
++    }
++
++    suspend fun sendTextReport(
++        text: String,
++        virtualKeyboardLayout: VirtualKeyboardLayout,
++        shouldSendEnter: Boolean
++    ): Boolean {
++        val host = activeHost ?: return false // the whole text goes to one host, even if another is chosen meanwhile
++        return typeText(text, virtualKeyboardLayout, shouldSendEnter) { id, bytes -> sendReport(host, id, bytes) }
++    }
++
++    private fun notifyHost(host: Host, id: Int, bytes: ByteArray): Boolean {
++        val server = gattServer ?: return false
++        val report = reports[id] ?: return false
++        return server.notifyCharacteristicChanged(host.device, report, false, bytes) == BluetoothStatusCodes.SUCCESS
++    }
++
++    private companion object {
++        const val TAG = "BluetoothLeHidCore"
++
++        // A scan response holds 31 bytes, 2 of them are the header of the name.
++        const val MAX_NAME_LENGTH = 29
++        const val INPUT_REPORT: Byte = 1
++
++        // In units of 1.25 ms. The number of requests is limited in case the host insists.
++        const val MAX_INTERVAL = 12
++        const val MAX_INTERVAL_REQUESTS = 10
++
++        /** Size in bytes of each input report, as declared in bluetoothHidDescriptor. */
++        val REPORT_SIZES = mapOf(KEYBOARD_REPORT_ID to 2, REMOTE_REPORT_ID to 2, MOUSE_REPORT_ID to 6)
++
++        val HID_SERVICE = uuid("1812")
++        val HID_INFORMATION = uuid("2a4a")
++        val REPORT_MAP = uuid("2a4b")
++        val HID_CONTROL_POINT = uuid("2a4c")
++        val REPORT = uuid("2a4d")
++        val CLIENT_CONFIGURATION = uuid("2902")
++        val REPORT_REFERENCE = uuid("2908")
++        val DEVICE_INFORMATION_SERVICE = uuid("180a")
++        val PNP_ID = uuid("2a50")
++        val BATTERY_SERVICE = uuid("180f")
++        val BATTERY_LEVEL = uuid("2a19")
++
++        // HID 1.11, no country, normally connectable.
++        val HID_INFORMATION_VALUE = byteArrayOf(0x11, 0x01, 0x00, 0x02)
++
++        // Bluetooth SIG vendor 0xFFFF (no assigned company), product 1, version 1.
++        val PNP_ID_VALUE = byteArrayOf(0x01, 0xFF.toByte(), 0xFF.toByte(), 0x01, 0x00, 0x01, 0x00)
++
++        fun uuid(id: String): UUID = UUID.fromString("0000$id-0000-1000-8000-00805f9b34fb")
++    }
++}
+diff --git a/app/src/main/java/com/atharok/btremote/data/bluetooth/BluetoothLocalData.kt b/app/src/main/java/com/atharok/btremote/data/bluetooth/BluetoothLocalData.kt
+index 328ec41..4bfb454 100644
+--- a/app/src/main/java/com/atharok/btremote/data/bluetooth/BluetoothLocalData.kt
++++ b/app/src/main/java/com/atharok/btremote/data/bluetooth/BluetoothLocalData.kt
+@@ -1,18 +1,19 @@
+ package com.atharok.btremote.data.bluetooth
+ 
+ import android.bluetooth.BluetoothAdapter
++import android.bluetooth.BluetoothClass
++import android.bluetooth.BluetoothDevice
+ import android.content.Context
+ import com.atharok.btremote.R
+ import com.atharok.btremote.common.extensions.unpair
+ import com.atharok.btremote.common.utils.checkBluetoothConnectPermission
+-import com.atharok.btremote.data.bluetooth.ble.BleHosts
+ import com.atharok.btremote.domain.entities.DeviceEntity
+ import com.atharok.btremote.domain.resources.Result
+ 
+ class BluetoothLocalData(
+     private val context: Context,
+     private val adapter: BluetoothAdapter?,
+-    private val bleHosts: BleHosts
++    private val isKnownHost: (BluetoothDevice) -> Boolean
+ ) {
+ 
+     // ---- About local device ----
+@@ -26,12 +27,12 @@ class BluetoothLocalData(
+     fun getBondedDevices(): List<DeviceEntity> {
+         val deviceEntities = mutableListOf<DeviceEntity>()
+         if (checkBluetoothConnectPermission(context)) {
+-            adapter?.bondedDevices?.filter { it in bleHosts }?.forEach { device ->
++            adapter?.bondedDevices?.filter { isKnownHost(it) }?.forEach { device ->
+                 deviceEntities.add(
+                     DeviceEntity(
+                         name = device.name ?: device.address,
+                         macAddress = device.address ?: "null",
+-                        category = device.bluetoothClass.majorDeviceClass
++                        category = device.bluetoothClass?.majorDeviceClass ?: BluetoothClass.Device.Major.UNCATEGORIZED
+                     )
+                 )
+             }
+diff --git a/app/src/main/java/com/atharok/btremote/data/bluetooth/HostCycle.kt b/app/src/main/java/com/atharok/btremote/data/bluetooth/HostCycle.kt
+new file mode 100644
+index 0000000..9eabc98
+--- /dev/null
++++ b/app/src/main/java/com/atharok/btremote/data/bluetooth/HostCycle.kt
+@@ -0,0 +1,83 @@
++package com.atharok.btremote.data.bluetooth
++
++/**
++ * The connected hosts in the order they connected, and the one that gets the input.
++ *
++ * While trapped, [next] goes once through all hosts, starting with the selected one. When it has
++ * been through all of them, it is the phone's turn.
++ */
++class HostCycle<T : Any> {
++    private val connected = mutableListOf<T>()
++    private var isTrapped = false
++
++    // Whose turn it is after a lost host. Null means the phone's.
++    private var afterLost: T? = null
++
++    val hosts: List<T> get() = connected.toList()
++
++    /** Where the trap starts. Also gets the input of the on-screen remote. */
++    var selected: T? = null
++        private set
++
++    /** Gets the input. Null if there is no host, or if it was lost and [next] wasn't called yet. */
++    var active: T? = null
++        private set
++
++    val isTrappedHostLost: Boolean get() = isTrapped && active == null
++
++    fun add(host: T) {
++        if (host in connected) return
++        connected.add(host)
++        if (selected == null) selected = host
++        if (!isTrapped) active = selected
++    }
++
++    /**
++     * Returns true if [host] had the trapped input. Nobody gets it then until [next] is called, so
++     * held keys and buttons can be let go first.
++     */
++    fun remove(host: T): Boolean {
++        val index = connected.indexOf(host)
++        if (index < 0) return false
++        val following = connected[(index + 1) % connected.size].takeIf { it != host }
++        val isLost = isTrapped && host == active
++        if (isLost || host == afterLost) {
++            // If the round started with this host, the following one hasn't had its turn yet.
++            afterLost = following.takeIf { host == selected || it != selected }
++        }
++        connected.removeAt(index)
++        if (selected == host) selected = following
++        if (isLost) active = null else if (!isTrapped) active = selected
++        return isLost
++    }
++
++    fun select(host: T) {
++        if (host !in connected) return
++        selected = host
++        if (!isTrapped) active = host
++    }
++
++    fun start() {
++        isTrapped = true
++        afterLost = null
++        active = selected
++    }
++
++    /** Moves on to the next host and returns it, or null if it is the phone's turn. */
++    fun next(): T? {
++        if (!isTrapped) return null
++        val current = active
++        val next =
++            if (current == null) afterLost
++            else connected[(connected.indexOf(current) + 1) % connected.size].takeIf { it != selected }
++        afterLost = null
++        if (next != null) active = next
++        return next
++    }
++
++    fun end() {
++        isTrapped = false
++        afterLost = null
++        active = selected
++    }
++}
+diff --git a/app/src/main/java/com/atharok/btremote/data/bluetooth/LeReportQueue.kt b/app/src/main/java/com/atharok/btremote/data/bluetooth/LeReportQueue.kt
+new file mode 100644
+index 0000000..1fbeb1b
+--- /dev/null
++++ b/app/src/main/java/com/atharok/btremote/data/bluetooth/LeReportQueue.kt
+@@ -0,0 +1,77 @@
++package com.atharok.btremote.data.bluetooth
++
++import com.atharok.btremote.common.utils.MOUSE_REPORT_ID
++import com.atharok.btremote.common.utils.MOUSE_REPORT_MAX_MOVE
++import com.atharok.btremote.common.utils.MOUSE_REPORT_MAX_WHEEL
++import com.atharok.btremote.common.utils.mouseReport
++
++/**
++ * Sends one report at a time. While the link is busy, mouse movements with the same buttons are
++ * added up, so the pointer catches up in one step instead of trailing behind. Clicks and keys keep
++ * their order and are never merged.
++ */
++class LeReportQueue(
++    private val now: () -> Long,
++    private val send: (id: Int, bytes: ByteArray) -> Boolean
++) {
++    private class Report(val id: Int, val bytes: ByteArray)
++
++    private val pending = ArrayDeque<Report>()
++    private var isSending = false
++    private var sentAt = 0L
++
++    @Synchronized
++    fun offer(id: Int, bytes: ByteArray) {
++        val last = pending.lastOrNull()
++        val merged = if (last != null && last.id == id && id == MOUSE_REPORT_ID) merge(last.bytes, bytes) else null
++        if (merged != null) pending.removeLast()
++        else if (pending.size >= MAX_PENDING) pending.removeFirst()
++        pending.addLast(Report(id, merged ?: bytes))
++        // Don't wait forever if the stack never confirms a report.
++        if (isSending && now() - sentAt > SENT_TIMEOUT_MILLIS) isSending = false
++        sendNext()
++    }
++
++    @Synchronized
++    fun onSent() {
++        isSending = false
++        sendNext()
++    }
++
++    @Synchronized
++    fun clear() {
++        pending.clear()
++        isSending = false
++    }
++
++    private fun sendNext() {
++        if (isSending) return
++        val report = pending.firstOrNull() ?: return
++        // A report the stack refuses stays first in line and is tried again with the next one.
++        if (send(report.id, report.bytes)) {
++            pending.removeFirst()
++            isSending = true
++            sentAt = now()
++        }
++    }
++
++    /** Null if the reports can't be merged without losing a click or movement. */
++    private fun merge(a: ByteArray, b: ByteArray): ByteArray? {
++        if (a[0] != b[0]) return null
++        val x = axis(a, 1) + axis(b, 1)
++        val y = axis(a, 3) + axis(b, 3)
++        val wheel = a[5] + b[5]
++        if (x !in -MOUSE_REPORT_MAX_MOVE..MOUSE_REPORT_MAX_MOVE) return null
++        if (y !in -MOUSE_REPORT_MAX_MOVE..MOUSE_REPORT_MAX_MOVE) return null
++        if (wheel !in -MOUSE_REPORT_MAX_WHEEL..MOUSE_REPORT_MAX_WHEEL) return null
++        return mouseReport(a[0].toInt(), x, y, wheel)
++    }
++
++    private fun axis(bytes: ByteArray, index: Int): Int =
++        (bytes[index].toInt() and 0xFF) or (bytes[index + 1].toInt() shl 8)
++
++    private companion object {
++        const val MAX_PENDING = 256
++        const val SENT_TIMEOUT_MILLIS = 500L
++    }
++}
+diff --git a/app/src/main/java/com/atharok/btremote/data/bluetooth/TextReports.kt b/app/src/main/java/com/atharok/btremote/data/bluetooth/TextReports.kt
+new file mode 100644
+index 0000000..c14c7d2
+--- /dev/null
++++ b/app/src/main/java/com/atharok/btremote/data/bluetooth/TextReports.kt
+@@ -0,0 +1,30 @@
++package com.atharok.btremote.data.bluetooth
++
++import com.atharok.btremote.common.utils.DELAY_BETWEEN_KEY_PRESSES_IN_MILLIS
++import com.atharok.btremote.common.utils.KEYBOARD_REPORT_ID
++import com.atharok.btremote.common.utils.REMOTE_INPUT_NONE
++import com.atharok.btremote.domain.entities.remoteInput.RemoteButtonProperties
++import com.atharok.btremote.domain.entities.remoteInput.keyboard.virtualKeyboard.VirtualKeyboardLayout
++import kotlinx.coroutines.delay
++
++/** Types [text] key by key. Returns false if a key couldn't be sent. */
++internal suspend fun typeText(
++    text: String,
++    virtualKeyboardLayout: VirtualKeyboardLayout,
++    shouldSendEnter: Boolean,
++    sendReport: (id: Int, bytes: ByteArray) -> Boolean
++): Boolean {
++    var success = true
++    text.forEach {
++        if (!sendReport(KEYBOARD_REPORT_ID, virtualKeyboardLayout.getKeyboardKey(it))) success = false
++        delay(DELAY_BETWEEN_KEY_PRESSES_IN_MILLIS)
++        sendReport(KEYBOARD_REPORT_ID, REMOTE_INPUT_NONE)
++        delay(DELAY_BETWEEN_KEY_PRESSES_IN_MILLIS)
++    }
++    if (shouldSendEnter) {
++        sendReport(KEYBOARD_REPORT_ID, RemoteButtonProperties.KeyboardEnterButton.input)
++        delay(DELAY_BETWEEN_KEY_PRESSES_IN_MILLIS)
++        sendReport(KEYBOARD_REPORT_ID, REMOTE_INPUT_NONE)
++    }
++    return success
++}
+diff --git a/app/src/main/java/com/atharok/btremote/data/bluetooth/ble/BleHidPeripheral.kt b/app/src/main/java/com/atharok/btremote/data/bluetooth/ble/BleHidPeripheral.kt
+deleted file mode 100644
+index 8d35dfb..0000000
+--- a/app/src/main/java/com/atharok/btremote/data/bluetooth/ble/BleHidPeripheral.kt
++++ /dev/null
+@@ -1,351 +0,0 @@
+-package com.atharok.btremote.data.bluetooth.ble
+-
+-import android.annotation.SuppressLint
+-import android.bluetooth.BluetoothDevice
+-import android.bluetooth.BluetoothGatt
+-import android.bluetooth.BluetoothGattCharacteristic
+-import android.bluetooth.BluetoothGattDescriptor
+-import android.bluetooth.BluetoothGattServer
+-import android.bluetooth.BluetoothGattServerCallback
+-import android.bluetooth.BluetoothGattService
+-import android.bluetooth.BluetoothManager
+-import android.bluetooth.BluetoothProfile
+-import android.bluetooth.BluetoothStatusCodes
+-import android.bluetooth.le.AdvertiseCallback
+-import android.bluetooth.le.AdvertiseData
+-import android.bluetooth.le.AdvertiseSettings
+-import android.bluetooth.le.BluetoothLeAdvertiser
+-import android.content.Context
+-import android.os.BatteryManager
+-import android.os.Handler
+-import android.os.HandlerThread
+-import android.os.ParcelUuid
+-import android.os.SystemClock
+-import com.atharok.btremote.common.extensions.isEncrypted
+-import com.atharok.btremote.common.utils.arePermissionsGranted
+-import com.atharok.btremote.common.utils.bluetoothPermissions
+-import com.atharok.btremote.domain.entities.BleStatus
+-import com.atharok.btremote.domain.entities.DeviceHidConnectionState
+-import kotlinx.coroutines.flow.MutableStateFlow
+-import kotlinx.coroutines.flow.StateFlow
+-
+-/** Hosts ask for input about this often, sending faster would only fill up Android's queue. */
+-private const val SEND_INTERVAL_MILLIS = 8L
+-/** Goes on if Android never says that a report was sent. */
+-private const val SEND_TIMEOUT_MILLIS = 500L
+-private const val ENCRYPTION_CHECK_MILLIS = 200L
+-
+-/**
+- * Makes the phone a BLE mouse and keyboard. A BLE device can't connect to the host itself: it is
+- * visible until a host connects, also one it is already paired with.
+- *
+- * Everything runs on one thread, because Android calls back on several.
+- */
+-@SuppressLint("MissingPermission") // checked in open()
+-class BleHidPeripheral(
+-    private val context: Context,
+-    private val bluetoothManager: BluetoothManager,
+-    private val hosts: BleHosts
+-) {
+-
+-    private val handler = Handler(HandlerThread("ble-hid").apply { start() }.looper)
+-
+-    private val _status = MutableStateFlow<BleStatus>(BleStatus.Off)
+-    val status: StateFlow<BleStatus> = _status
+-
+-    private val _isRunning = MutableStateFlow(false)
+-    val isRunning: StateFlow<Boolean> = _isRunning
+-
+-    private val _connectionState = MutableStateFlow(DeviceHidConnectionState())
+-    val connectionState: StateFlow<DeviceHidConnectionState> = _connectionState
+-
+-    private fun setStatus(status: BleStatus) {
+-        _status.value = status
+-        _connectionState.value = if (status is BleStatus.Connected) {
+-            DeviceHidConnectionState(BluetoothProfile.STATE_CONNECTED, status.deviceName)
+-        } else {
+-            DeviceHidConnectionState()
+-        }
+-    }
+-
+-    // ---- State, only used on the handler's thread ----
+-
+-    private var server: BluetoothGattServer? = null
+-    private var services: HidGattServices? = null
+-    private val servicesToAdd = ArrayDeque<BluetoothGattService>()
+-    private var advertiser: BluetoothLeAdvertiser? = null
+-    private var advertiseCallback: AdvertiseCallback? = null
+-
+-    /** Connected devices that want the reports. */
+-    private val subscribers = LinkedHashSet<BluetoothDevice>()
+-    private var host: BluetoothDevice? = null
+-    /** Off after the user disconnected, or the host would connect again at once. */
+-    private var acceptsHosts = true
+-
+-    // ---- Control ----
+-
+-    /** Also makes the phone visible again after [disconnect]. */
+-    fun start() {
+-        _isRunning.value = true
+-        onHandler {
+-            acceptsHosts = true
+-            stopAdvertising()
+-            if (server == null) {
+-                open()
+-            } else {
+-                // A host that stayed connected doesn't look for the phone again.
+-                bluetoothManager.getConnectedDevices(BluetoothProfile.GATT_SERVER).forEach { addKnownHost(it) }
+-                update()
+-            }
+-        }
+-    }
+-
+-    fun stop() {
+-        _isRunning.value = false
+-        onHandler { close() }
+-    }
+-
+-    private fun close() {
+-        stopAdvertising()
+-        host = null
+-        subscribers.clear()
+-        queue.clear()
+-        servicesToAdd.clear()
+-        server?.close()
+-        server = null
+-        services = null
+-        setStatus(BleStatus.Off)
+-    }
+-
+-    /** Stops using the current host until [start] is called. */
+-    fun disconnect() = onHandler {
+-        acceptsHosts = false
+-        host?.let { server?.cancelConnection(it) }
+-        subscribers.clear()
+-        update()
+-    }
+-
+-    private fun open() {
+-        val adapter = bluetoothManager.adapter
+-        if (!arePermissionsGranted(context, bluetoothPermissions)) return
+-        advertiser = adapter?.bluetoothLeAdvertiser // null while Bluetooth is off
+-        val newServer = if (advertiser == null) null else bluetoothManager.openGattServer(context, serverCallback)
+-        if (newServer == null) {
+-            setStatus(if (adapter?.isEnabled == true) BleStatus.Unsupported else BleStatus.Off)
+-            return
+-        }
+-        server = newServer
+-        val newServices = HidGattServices(::batteryLevel)
+-        services = newServices
+-        servicesToAdd.addAll(newServices.all)
+-        addNextService()
+-    }
+-
+-    /** Android adds one service at a time; the phone gets visible when all are there. */
+-    private fun addNextService() {
+-        val service = servicesToAdd.removeFirstOrNull()
+-        if (service == null) update() else server?.addService(service)
+-    }
+-
+-    /**
+-     * A known host doesn't subscribe again. The connection starts unencrypted, and nothing may be
+-     * sent before Android and the host have proven to each other with their keys who they are.
+-     */
+-    private fun addKnownHost(device: BluetoothDevice) {
+-        if (server == null || device in subscribers || device !in hosts) return
+-        if (bluetoothManager.getConnectionState(device, BluetoothProfile.GATT_SERVER) != BluetoothProfile.STATE_CONNECTED) return
+-        if (device.isEncrypted() == false) {
+-            handler.postDelayed({ addKnownHost(device) }, ENCRYPTION_CHECK_MILLIS)
+-        } else {
+-            subscribers.add(device)
+-            update()
+-        }
+-    }
+-
+-    /** Picks the host and makes the phone visible if there is none. */
+-    private fun update() {
+-        if (server == null || servicesToAdd.isNotEmpty()) return
+-        val newHost = if (acceptsHosts) host?.takeIf { it in subscribers } ?: subscribers.lastOrNull() else null
+-        if (newHost != host) {
+-            host = newHost
+-            queue.clear()
+-            isSending = false
+-            // Android only lets the app end a connection that it has joined.
+-            newHost?.let { server?.connect(it, false) }
+-        }
+-        when {
+-            newHost != null -> {
+-                stopAdvertising()
+-                setStatus(BleStatus.Connected(newHost.name ?: newHost.address))
+-            }
+-            acceptsHosts -> startAdvertising()
+-            else -> {
+-                stopAdvertising()
+-                setStatus(BleStatus.Off)
+-            }
+-        }
+-    }
+-
+-    // ---- Visibility ----
+-
+-    private fun startAdvertising(withName: Boolean = true) {
+-        if (advertiseCallback != null) {
+-            setStatus(BleStatus.Visible)
+-            return
+-        }
+-        val settings = AdvertiseSettings.Builder()
+-            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED)
+-            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
+-            .setConnectable(true)
+-            .build()
+-        val data = AdvertiseData.Builder().addServiceUuid(ParcelUuid(HID_SERVICE)).build()
+-        // The name has its own packet, because it may be long.
+-        val scanResponse = AdvertiseData.Builder().setIncludeDeviceName(withName).build()
+-        val callback = object : AdvertiseCallback() {
+-            override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) = onHandler {
+-                if (advertiseCallback === this) setStatus(BleStatus.Visible)
+-            }
+-
+-            override fun onStartFailure(errorCode: Int) = onHandler {
+-                if (advertiseCallback !== this) return@onHandler
+-                advertiseCallback = null
+-                if (errorCode == ADVERTISE_FAILED_DATA_TOO_LARGE && withName) {
+-                    startAdvertising(withName = false)
+-                } else {
+-                    setStatus(BleStatus.Failed(errorCode))
+-                }
+-            }
+-        }
+-        advertiseCallback = callback
+-        advertiser?.startAdvertising(settings, data, scanResponse, callback)
+-    }
+-
+-    private fun stopAdvertising() {
+-        advertiseCallback?.let { advertiser?.stopAdvertising(it) }
+-        advertiseCallback = null
+-    }
+-
+-    // ---- Requests of the host ----
+-
+-    private val serverCallback = object : BluetoothGattServerCallback() {
+-
+-        override fun onServiceAdded(status: Int, service: BluetoothGattService) = onHandler { addNextService() }
+-
+-        // Also called for devices that have nothing to do with the app, like a watch.
+-        override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) = onHandler {
+-            if (newState == BluetoothProfile.STATE_CONNECTED) {
+-                addKnownHost(device)
+-            } else {
+-                subscribers.remove(device)
+-                update()
+-            }
+-        }
+-
+-        override fun onCharacteristicReadRequest(
+-            device: BluetoothDevice, requestId: Int, offset: Int, characteristic: BluetoothGattCharacteristic
+-        ) = onHandler { respond(device, requestId, offset, services?.read(characteristic)) }
+-
+-        override fun onDescriptorReadRequest(
+-            device: BluetoothDevice, requestId: Int, offset: Int, descriptor: BluetoothGattDescriptor
+-        ) = onHandler {
+-            val value = if (descriptor.uuid == CLIENT_CONFIGURATION) {
+-                byteArrayOf(if (device in subscribers) 1 else 0, 0)
+-            } else {
+-                services?.readReportReference(descriptor)
+-            }
+-            respond(device, requestId, offset, value)
+-        }
+-
+-        override fun onDescriptorWriteRequest(
+-            device: BluetoothDevice, requestId: Int, descriptor: BluetoothGattDescriptor,
+-            preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray
+-        ) = onHandler {
+-            if (responseNeeded) {
+-                server?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
+-            }
+-            val isReport = services?.isReport(descriptor.characteristic) == true
+-            if (descriptor.uuid != CLIENT_CONFIGURATION || !isReport) return@onHandler
+-            // A host wants all reports or none.
+-            if (value.firstOrNull() == 1.toByte()) {
+-                hosts.add(device)
+-                subscribers.add(device)
+-            } else {
+-                hosts.remove(device)
+-                subscribers.remove(device)
+-            }
+-            update()
+-        }
+-
+-        // Protocol mode and suspend: nothing to do, but the host may wait for the answer.
+-        override fun onCharacteristicWriteRequest(
+-            device: BluetoothDevice, requestId: Int, characteristic: BluetoothGattCharacteristic,
+-            preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray
+-        ) = onHandler {
+-            if (responseNeeded) {
+-                server?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
+-            }
+-        }
+-
+-        override fun onNotificationSent(device: BluetoothDevice, status: Int) = onHandler {
+-            if (device == host) onReportSent()
+-        }
+-    }
+-
+-    private fun respond(device: BluetoothDevice, requestId: Int, offset: Int, value: ByteArray?) {
+-        val status = when {
+-            value == null -> BluetoothGatt.GATT_READ_NOT_PERMITTED
+-            offset > value.size -> BluetoothGatt.GATT_INVALID_OFFSET
+-            else -> BluetoothGatt.GATT_SUCCESS
+-        }
+-        // Long values are read in several parts.
+-        val part = if (status == BluetoothGatt.GATT_SUCCESS) value?.copyOfRange(offset, value.size) else null
+-        server?.sendResponse(device, requestId, status, offset, part)
+-    }
+-
+-    // ---- Reports ----
+-
+-    private val queue = ReportQueue()
+-    private var isSending = false
+-    private var lastSentAt = 0L
+-
+-    fun sendReport(id: Int, bytes: ByteArray): Boolean {
+-        if (status.value !is BleStatus.Connected) return false
+-        onHandler {
+-            queue.add(id, bytes)
+-            if (!isSending) sendNext()
+-        }
+-        return true
+-    }
+-
+-    private fun sendNext() {
+-        handler.removeCallbacks(sendNextRunnable)
+-        val device = host ?: return
+-        val report = queue.next()
+-        isSending = report != null
+-        if (report == null) return
+-        lastSentAt = SystemClock.uptimeMillis()
+-        val characteristic = services?.reports?.get(report.id)
+-        val result = if (characteristic == null) null else {
+-            server?.notifyCharacteristicChanged(device, characteristic, false, report.bytes)
+-        }
+-        val wait = if (result == BluetoothStatusCodes.SUCCESS) SEND_TIMEOUT_MILLIS else SEND_INTERVAL_MILLIS
+-        handler.postDelayed(sendNextRunnable, wait)
+-    }
+-
+-    private fun onReportSent() {
+-        if (!isSending) return
+-        handler.removeCallbacks(sendNextRunnable)
+-        handler.postAtTime(sendNextRunnable, lastSentAt + SEND_INTERVAL_MILLIS)
+-    }
+-
+-    private val sendNextRunnable = Runnable { sendNext() }
+-
+-    // ---- Helpers ----
+-
+-    private fun onHandler(action: () -> Unit) {
+-        handler.post(action)
+-    }
+-
+-    private fun batteryLevel(): Int =
+-        context.getSystemService(BatteryManager::class.java).getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+-}
+diff --git a/app/src/main/java/com/atharok/btremote/data/bluetooth/ble/BleHosts.kt b/app/src/main/java/com/atharok/btremote/data/bluetooth/ble/BleHosts.kt
+deleted file mode 100644
+index ad70a38..0000000
+--- a/app/src/main/java/com/atharok/btremote/data/bluetooth/ble/BleHosts.kt
++++ /dev/null
+@@ -1,29 +0,0 @@
+-package com.atharok.btremote.data.bluetooth.ble
+-
+-import android.annotation.SuppressLint
+-import android.bluetooth.BluetoothDevice
+-import android.content.Context
+-import androidx.core.content.edit
+-
+-private const val PREFERENCES = "ble_hosts"
+-
+-/**
+- * Remembers the paired devices that used the phone as a BLE mouse and keyboard. They subscribe to
+- * the reports only once and expect that to be remembered when they connect again.
+- */
+-@SuppressLint("MissingPermission") // only used while connected, which needs the permission
+-class BleHosts(context: Context) {
+-
+-    private val preferences = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
+-
+-    fun add(device: BluetoothDevice) = preferences.edit { putString(device.address, device.name ?: "") }
+-
+-    fun remove(device: BluetoothDevice) = preferences.edit { remove(device.address) }
+-
+-    /** The address can change after pairing, so the name counts too. */
+-    operator fun contains(device: BluetoothDevice): Boolean {
+-        if (device.bondState != BluetoothDevice.BOND_BONDED) return false
+-        return preferences.contains(device.address) ||
+-                device.name?.let { it.isNotEmpty() && it in preferences.all.values } == true
+-    }
+-}
+diff --git a/app/src/main/java/com/atharok/btremote/data/bluetooth/ble/HidGattServices.kt b/app/src/main/java/com/atharok/btremote/data/bluetooth/ble/HidGattServices.kt
+deleted file mode 100644
+index 3fc432a..0000000
+--- a/app/src/main/java/com/atharok/btremote/data/bluetooth/ble/HidGattServices.kt
++++ /dev/null
+@@ -1,120 +0,0 @@
+-package com.atharok.btremote.data.bluetooth.ble
+-
+-import android.bluetooth.BluetoothGattCharacteristic
+-import android.bluetooth.BluetoothGattDescriptor
+-import android.bluetooth.BluetoothGattService
+-import com.atharok.btremote.common.utils.KEYBOARD_REPORT_ID
+-import com.atharok.btremote.common.utils.MOUSE_REPORT_ID
+-import com.atharok.btremote.common.utils.REMOTE_REPORT_ID
+-import com.atharok.btremote.common.utils.bluetoothHidDescriptor
+-import java.util.UUID
+-
+-private fun uuid(short: Int): UUID = UUID.fromString("%08x-0000-1000-8000-00805f9b34fb".format(short))
+-
+-internal val HID_SERVICE: UUID = uuid(0x1812)
+-private val DEVICE_INFORMATION_SERVICE = uuid(0x180A)
+-private val BATTERY_SERVICE = uuid(0x180F)
+-
+-private val REPORT_MAP = uuid(0x2A4B)
+-private val HID_INFORMATION = uuid(0x2A4A)
+-private val HID_CONTROL_POINT = uuid(0x2A4C)
+-private val PROTOCOL_MODE = uuid(0x2A4E)
+-private val REPORT = uuid(0x2A4D)
+-private val PNP_ID = uuid(0x2A50)
+-private val BATTERY_LEVEL = uuid(0x2A19)
+-
+-/** Written by the host to switch the notifications of a characteristic on. */
+-internal val CLIENT_CONFIGURATION: UUID = uuid(0x2902)
+-private val REPORT_REFERENCE = uuid(0x2908)
+-
+-private const val INPUT_REPORT_TYPE: Byte = 1
+-
+-/**
+- * The services that make up a BLE mouse and keyboard (HID over GATT profile). The host has to pair
+- * before it may read or subscribe to anything of the HID service.
+- */
+-internal class HidGattServices(private val batteryLevel: () -> Int) {
+-
+-    /** The input reports by report ID, with the number of bytes of each. */
+-    private val reportSizes = mapOf(KEYBOARD_REPORT_ID to 2, MOUSE_REPORT_ID to 4, REMOTE_REPORT_ID to 2)
+-
+-    val reports: Map<Int, BluetoothGattCharacteristic> = reportSizes.keys.associateWith { reportId ->
+-        characteristic(
+-            REPORT,
+-            BluetoothGattCharacteristic.PROPERTY_READ or BluetoothGattCharacteristic.PROPERTY_NOTIFY
+-        ).apply {
+-            addDescriptor(clientConfiguration())
+-            addDescriptor(BluetoothGattDescriptor(REPORT_REFERENCE, BluetoothGattDescriptor.PERMISSION_READ_ENCRYPTED))
+-        }
+-    }
+-
+-    val all: List<BluetoothGattService> = listOf(
+-        service(
+-            HID_SERVICE,
+-            characteristic(HID_INFORMATION, BluetoothGattCharacteristic.PROPERTY_READ),
+-            characteristic(REPORT_MAP, BluetoothGattCharacteristic.PROPERTY_READ),
+-            characteristic(
+-                PROTOCOL_MODE,
+-                BluetoothGattCharacteristic.PROPERTY_READ or BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
+-                BluetoothGattCharacteristic.PERMISSION_READ_ENCRYPTED or BluetoothGattCharacteristic.PERMISSION_WRITE_ENCRYPTED
+-            ),
+-            characteristic(
+-                HID_CONTROL_POINT,
+-                BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
+-                BluetoothGattCharacteristic.PERMISSION_WRITE_ENCRYPTED
+-            ),
+-            *reports.values.toTypedArray()
+-        ),
+-        service(
+-            DEVICE_INFORMATION_SERVICE,
+-            characteristic(PNP_ID, BluetoothGattCharacteristic.PROPERTY_READ, BluetoothGattCharacteristic.PERMISSION_READ)
+-        ),
+-        service(
+-            BATTERY_SERVICE,
+-            characteristic(
+-                BATTERY_LEVEL,
+-                BluetoothGattCharacteristic.PROPERTY_READ or BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+-                BluetoothGattCharacteristic.PERMISSION_READ
+-            ).apply { addDescriptor(clientConfiguration()) }
+-        )
+-    )
+-
+-    fun isReport(characteristic: BluetoothGattCharacteristic): Boolean = characteristic.uuid == REPORT
+-
+-    /** The value the host reads, or null if there is none. */
+-    fun read(characteristic: BluetoothGattCharacteristic): ByteArray? = when (characteristic.uuid) {
+-        HID_INFORMATION -> byteArrayOf(0x11, 0x01, 0x00, 0x02) // HID 1.11, no country, normally connectable
+-        REPORT_MAP -> bluetoothHidDescriptor
+-        PROTOCOL_MODE -> byteArrayOf(0x01) // report protocol
+-        REPORT -> reportId(characteristic)?.let { ByteArray(reportSizes.getValue(it)) } // nothing pressed
+-        PNP_ID -> byteArrayOf(0x01, 0xFF.toByte(), 0xFF.toByte(), 0x01, 0x00, 0x01, 0x00) // no vendor
+-        BATTERY_LEVEL -> byteArrayOf(batteryLevel().coerceIn(0, 100).toByte())
+-        else -> null
+-    }
+-
+-    /** Which report a report characteristic stands for; null for any other descriptor. */
+-    fun readReportReference(descriptor: BluetoothGattDescriptor): ByteArray? {
+-        if (descriptor.uuid != REPORT_REFERENCE) return null
+-        return reportId(descriptor.characteristic)?.let { byteArrayOf(it.toByte(), INPUT_REPORT_TYPE) }
+-    }
+-
+-    /** All report characteristics have the same UUID, the instance ID tells them apart. */
+-    private fun reportId(characteristic: BluetoothGattCharacteristic): Int? =
+-        reports.entries.firstOrNull { it.value.instanceId == characteristic.instanceId }?.key
+-
+-    private fun service(uuid: UUID, vararg characteristics: BluetoothGattCharacteristic) =
+-        BluetoothGattService(uuid, BluetoothGattService.SERVICE_TYPE_PRIMARY).apply {
+-            characteristics.forEach { addCharacteristic(it) }
+-        }
+-
+-    private fun characteristic(
+-        uuid: UUID,
+-        properties: Int,
+-        permissions: Int = BluetoothGattCharacteristic.PERMISSION_READ_ENCRYPTED
+-    ) = BluetoothGattCharacteristic(uuid, properties, permissions)
+-
+-    private fun clientConfiguration() = BluetoothGattDescriptor(
+-        CLIENT_CONFIGURATION,
+-        BluetoothGattDescriptor.PERMISSION_READ_ENCRYPTED or BluetoothGattDescriptor.PERMISSION_WRITE_ENCRYPTED
+-    )
+-}
+diff --git a/app/src/main/java/com/atharok/btremote/data/bluetooth/ble/ReportQueue.kt b/app/src/main/java/com/atharok/btremote/data/bluetooth/ble/ReportQueue.kt
+deleted file mode 100644
+index 082a5bb..0000000
+--- a/app/src/main/java/com/atharok/btremote/data/bluetooth/ble/ReportQueue.kt
++++ /dev/null
+@@ -1,37 +0,0 @@
+-package com.atharok.btremote.data.bluetooth.ble
+-
+-import com.atharok.btremote.common.utils.MOUSE_REPORT_ID
+-
+-/**
+- * Reports waiting to be sent. A mouse reports far more often than BLE can send, so movements that
+- * wait are added up: the pointer then doesn't lag behind and still arrives at the right place.
+- */
+-internal class ReportQueue {
+-
+-    class Report(val id: Int, val bytes: ByteArray)
+-
+-    private val reports = ArrayDeque<Report>()
+-
+-    fun add(id: Int, bytes: ByteArray) {
+-        val merged = reports.lastOrNull()?.let { merge(it, id, bytes) }
+-        if (merged != null) reports[reports.lastIndex] = merged else reports.addLast(Report(id, bytes))
+-    }
+-
+-    fun next(): Report? = reports.removeFirstOrNull()
+-
+-    fun clear() = reports.clear()
+-
+-    /** Mouse reports are the buttons followed by the movement in x, y and wheel. */
+-    private fun merge(last: Report, id: Int, bytes: ByteArray): Report? {
+-        if (id != MOUSE_REPORT_ID || last.id != MOUSE_REPORT_ID) return null
+-        if (last.bytes.size != bytes.size || last.bytes[0] != bytes[0]) return null
+-        val sum = ByteArray(bytes.size)
+-        sum[0] = bytes[0]
+-        for (i in 1 until bytes.size) {
+-            val value = last.bytes[i] + bytes[i]
+-            if (value !in -127..127) return null
+-            sum[i] = value.toByte()
+-        }
+-        return Report(id, sum)
+-    }
+-}
+diff --git a/app/src/main/java/com/atharok/btremote/data/repositories/BluetoothRepositoryImpl.kt b/app/src/main/java/com/atharok/btremote/data/repositories/BluetoothRepositoryImpl.kt
+index 1706697..95335e9 100644
+--- a/app/src/main/java/com/atharok/btremote/data/repositories/BluetoothRepositoryImpl.kt
++++ b/app/src/main/java/com/atharok/btremote/data/repositories/BluetoothRepositoryImpl.kt
+@@ -1,25 +1,22 @@
+ package com.atharok.btremote.data.repositories
+ 
+-import com.atharok.btremote.common.utils.DELAY_BETWEEN_KEY_PRESSES_IN_MILLIS
+-import com.atharok.btremote.common.utils.KEYBOARD_REPORT_ID
+-import com.atharok.btremote.common.utils.REMOTE_INPUT_NONE
++import com.atharok.btremote.data.bluetooth.BluetoothLeHidCore
+ import com.atharok.btremote.data.bluetooth.BluetoothLocalData
+ import com.atharok.btremote.data.bluetooth.BluetoothStatus
+-import com.atharok.btremote.data.bluetooth.ble.BleHidPeripheral
+ import com.atharok.btremote.domain.entities.BleStatus
++import com.atharok.btremote.domain.entities.ConnectedHost
+ import com.atharok.btremote.domain.entities.DeviceEntity
+ import com.atharok.btremote.domain.entities.DeviceHidConnectionState
+-import com.atharok.btremote.domain.entities.remoteInput.RemoteButtonProperties
+ import com.atharok.btremote.domain.entities.remoteInput.keyboard.virtualKeyboard.VirtualKeyboardLayout
+ import com.atharok.btremote.domain.repositories.BluetoothRepository
+ import com.atharok.btremote.domain.resources.Result
+-import kotlinx.coroutines.delay
++import kotlinx.coroutines.flow.SharedFlow
+ import kotlinx.coroutines.flow.StateFlow
+ 
+ class BluetoothRepositoryImpl(
+     private val bluetoothStatus: BluetoothStatus,
+     private val bluetoothLocalData: BluetoothLocalData,
+-    private val bleHidPeripheral: BleHidPeripheral
++    private val bluetoothLeHidCore: BluetoothLeHidCore
+ ): BluetoothRepository {
+ 
+     // ---- BluetoothStatus ----
+@@ -36,36 +33,43 @@ class BluetoothRepositoryImpl(
+ 
+     override fun unpairDevice(address: String?): Result<Boolean> = bluetoothLocalData.unpairDevice(address)
+ 
+-    // ---- BleHidPeripheral ----
++    // ---- BluetoothLeHidCore ----
+ 
+-    override fun startHidProfile() = bleHidPeripheral.start()
++    override fun startHidProfile() = bluetoothLeHidCore.start()
+ 
+-    override fun stopHidProfile() = bleHidPeripheral.stop()
++    override fun stopHidProfile() = bluetoothLeHidCore.stop()
+ 
+-    override fun isBluetoothServiceRunning(): StateFlow<Boolean> = bleHidPeripheral.isRunning
++    override fun isBluetoothServiceRunning(): StateFlow<Boolean> = bluetoothLeHidCore.isServiceRunning
+ 
+-    override fun getBleStatus(): StateFlow<BleStatus> = bleHidPeripheral.status
++    override fun getBleStatus(): StateFlow<BleStatus> = bluetoothLeHidCore.status
+ 
+-    override fun disconnectDevice() = bleHidPeripheral.disconnect()
++    override fun disconnectDevice() = bluetoothLeHidCore.disconnect()
+ 
+-    override fun getDeviceHidConnectionState(): StateFlow<DeviceHidConnectionState> = bleHidPeripheral.connectionState
++    override fun getDeviceHidConnectionState(): StateFlow<DeviceHidConnectionState> = bluetoothLeHidCore.connectionState
+ 
+-    override fun sendReport(id: Int, bytes: ByteArray): Boolean = bleHidPeripheral.sendReport(id, bytes)
++    override fun sendReport(id: Int, bytes: ByteArray): Boolean = bluetoothLeHidCore.sendReport(id, bytes)
+ 
+     override suspend fun sendTextReport(
+         text: String,
+         virtualKeyboardLayout: VirtualKeyboardLayout,
+         shouldSendEnter: Boolean
+     ): Boolean {
+-        val keys = text.map { virtualKeyboardLayout.getKeyboardKey(it) }.toMutableList()
+-        if (shouldSendEnter) keys += RemoteButtonProperties.KeyboardEnterButton.input
+-        var success = true
+-        keys.forEach { key ->
+-            success = sendReport(KEYBOARD_REPORT_ID, key) && success
+-            delay(DELAY_BETWEEN_KEY_PRESSES_IN_MILLIS)
+-            sendReport(KEYBOARD_REPORT_ID, REMOTE_INPUT_NONE)
+-            delay(DELAY_BETWEEN_KEY_PRESSES_IN_MILLIS)
+-        }
+-        return success
++        return bluetoothLeHidCore.sendTextReport(text, virtualKeyboardLayout, shouldSendEnter)
+     }
++
++    override fun getConnectedHosts(): StateFlow<List<ConnectedHost>> = bluetoothLeHidCore.connectedHosts
++
++    override fun selectHost(address: String) = bluetoothLeHidCore.selectHost(address)
++
++    // ---- HostSwitcher ----
++
++    override fun startTrap(): String? = bluetoothLeHidCore.startTrap()
++
++    override fun selectNextHost(): String? = bluetoothLeHidCore.selectNextHost()
++
++    override fun endTrap() = bluetoothLeHidCore.endTrap()
++
++    override val trappedHostLost: SharedFlow<Unit> get() = bluetoothLeHidCore.trappedHostLost
++
++    override fun isTrappedHostLost(): Boolean = bluetoothLeHidCore.isTrappedHostLost()
+ }
+diff --git a/app/src/main/java/com/atharok/btremote/domain/entities/ConnectedHost.kt b/app/src/main/java/com/atharok/btremote/domain/entities/ConnectedHost.kt
+new file mode 100644
+index 0000000..767fc83
+--- /dev/null
++++ b/app/src/main/java/com/atharok/btremote/domain/entities/ConnectedHost.kt
+@@ -0,0 +1,7 @@
++package com.atharok.btremote.domain.entities
++
++data class ConnectedHost(
++    val address: String,
++    val name: String,
++    val isSelected: Boolean
++)
+diff --git a/app/src/main/java/com/atharok/btremote/domain/entities/remoteInput/PhysicalVolumeButtonAction.kt b/app/src/main/java/com/atharok/btremote/domain/entities/remoteInput/PhysicalVolumeButtonAction.kt
+index a9ee0dd..3ec5453 100644
+--- a/app/src/main/java/com/atharok/btremote/domain/entities/remoteInput/PhysicalVolumeButtonAction.kt
++++ b/app/src/main/java/com/atharok/btremote/domain/entities/remoteInput/PhysicalVolumeButtonAction.kt
+@@ -6,6 +6,7 @@ import com.atharok.btremote.common.utils.KEYBOARD_REPORT_ID
+ import com.atharok.btremote.common.utils.MOUSE_REPORT_ID
+ import com.atharok.btremote.common.utils.REMOTE_INPUT_NONE
+ import com.atharok.btremote.common.utils.REMOTE_REPORT_ID
++import com.atharok.btremote.common.utils.mouseReport
+ 
+ enum class PhysicalVolumeButtonAction(
+     @param:StringRes val stringRes: Int,
+@@ -82,13 +83,13 @@ enum class PhysicalVolumeButtonAction(
+     MOUSE_CLICK_LEFT(
+         stringRes = R.string.mouse_click_left,
+         hidReportId = MOUSE_REPORT_ID,
+-        pressedBytes = byteArrayOf(MouseAction.MOUSE_CLICK_LEFT.byte, 0x00, 0x00, 0x00),
+-        releasedBytes = byteArrayOf(MouseAction.NONE.byte, 0x00, 0x00, 0x00)
++        pressedBytes = mouseReport(MouseAction.MOUSE_CLICK_LEFT.byte.toInt()),
++        releasedBytes = mouseReport(MouseAction.NONE.byte.toInt())
+     ),
+     MOUSE_CLICK_RIGHT(
+         stringRes = R.string.mouse_click_right,
+         hidReportId = MOUSE_REPORT_ID,
+-        pressedBytes = byteArrayOf(MouseAction.MOUSE_CLICK_RIGHT.byte, 0x00, 0x00, 0x00),
+-        releasedBytes = byteArrayOf(MouseAction.NONE.byte, 0x00, 0x00, 0x00)
++        pressedBytes = mouseReport(MouseAction.MOUSE_CLICK_RIGHT.byte.toInt()),
++        releasedBytes = mouseReport(MouseAction.NONE.byte.toInt())
+     )
+ }
+\ No newline at end of file
+diff --git a/app/src/main/java/com/atharok/btremote/domain/repositories/BluetoothRepository.kt b/app/src/main/java/com/atharok/btremote/domain/repositories/BluetoothRepository.kt
+index 6c3afff..3cc86fa 100644
+--- a/app/src/main/java/com/atharok/btremote/domain/repositories/BluetoothRepository.kt
++++ b/app/src/main/java/com/atharok/btremote/domain/repositories/BluetoothRepository.kt
+@@ -1,13 +1,14 @@
+ package com.atharok.btremote.domain.repositories
+ 
+ import com.atharok.btremote.domain.entities.BleStatus
++import com.atharok.btremote.domain.entities.ConnectedHost
+ import com.atharok.btremote.domain.entities.DeviceEntity
+ import com.atharok.btremote.domain.entities.DeviceHidConnectionState
+ import com.atharok.btremote.domain.entities.remoteInput.keyboard.virtualKeyboard.VirtualKeyboardLayout
+ import com.atharok.btremote.domain.resources.Result
+ import kotlinx.coroutines.flow.StateFlow
+ 
+-interface BluetoothRepository {
++interface BluetoothRepository : HostSwitcher {
+ 
+     // ---- BluetoothStatus ----
+ 
+@@ -20,7 +21,7 @@ interface BluetoothRepository {
+     fun getBondedDevices(): List<DeviceEntity>
+     fun unpairDevice(address: String?): Result<Boolean>
+ 
+-    // ---- BleHidPeripheral ----
++    // ---- BluetoothLeHidCore ----
+ 
+     /** Also makes the phone visible again after [disconnectDevice]. */
+     fun startHidProfile()
+@@ -42,4 +43,9 @@ interface BluetoothRepository {
+         virtualKeyboardLayout: VirtualKeyboardLayout,
+         shouldSendEnter: Boolean
+     ): Boolean
++
++    fun getConnectedHosts(): StateFlow<List<ConnectedHost>>
++
++    /** Chooses the host that gets the input of the on-screen remote and that the trap starts with. */
++    fun selectHost(address: String)
+ }
+\ No newline at end of file
+diff --git a/app/src/main/java/com/atharok/btremote/domain/repositories/HostSwitcher.kt b/app/src/main/java/com/atharok/btremote/domain/repositories/HostSwitcher.kt
+new file mode 100644
+index 0000000..8e9819c
+--- /dev/null
++++ b/app/src/main/java/com/atharok/btremote/domain/repositories/HostSwitcher.kt
+@@ -0,0 +1,20 @@
++package com.atharok.btremote.domain.repositories
++
++import kotlinx.coroutines.flow.SharedFlow
++
++/** Decides which connected host gets the trapped mouse and keyboard. */
++interface HostSwitcher {
++    /** Returns the name of the host that gets the input if there are several, else null. */
++    fun startTrap(): String?
++
++    /** Moves on to the next host and returns its name, or null if it is the phone's turn. */
++    fun selectNextHost(): String?
++
++    fun endTrap()
++
++    /** Emits when the host that had the trapped input disconnects. The trap has to move on then. */
++    val trappedHostLost: SharedFlow<Unit>
++
++    /** False again once the trap has moved on, for example because the trap key was pressed. */
++    fun isTrappedHostLost(): Boolean
++}
+diff --git a/app/src/main/java/com/atharok/btremote/domain/usecases/RemoteUseCase.kt b/app/src/main/java/com/atharok/btremote/domain/usecases/RemoteUseCase.kt
+index 0923b6d..daf5e93 100644
+--- a/app/src/main/java/com/atharok/btremote/domain/usecases/RemoteUseCase.kt
++++ b/app/src/main/java/com/atharok/btremote/domain/usecases/RemoteUseCase.kt
+@@ -1,10 +1,13 @@
+ package com.atharok.btremote.domain.usecases
+ 
++import com.atharok.btremote.domain.entities.ConnectedHost
+ import com.atharok.btremote.domain.entities.remoteInput.keyboard.virtualKeyboard.VirtualKeyboardLayout
+ import com.atharok.btremote.domain.entities.settings.RemoteSettings
+ import com.atharok.btremote.domain.repositories.BluetoothRepository
+ import com.atharok.btremote.domain.repositories.DataStoreRepository
++import com.atharok.btremote.domain.repositories.HostSwitcher
+ import kotlinx.coroutines.flow.Flow
++import kotlinx.coroutines.flow.StateFlow
+ 
+ class RemoteUseCase(
+     private val bluetoothRepository: BluetoothRepository,
+@@ -21,6 +24,14 @@ class RemoteUseCase(
+         bluetoothRepository.disconnectDevice()
+     }
+ 
++    // ---- Hosts ----
++
++    val hostSwitcher: HostSwitcher get() = bluetoothRepository
++
++    fun getConnectedHosts(): StateFlow<List<ConnectedHost>> = bluetoothRepository.getConnectedHosts()
++
++    fun selectHost(address: String) = bluetoothRepository.selectHost(address)
++
+     // ---- Send ----
+ 
+     fun sendReport(id: Int, bytes: ByteArray): Boolean {
+diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/BluetoothHidService.kt b/app/src/main/java/com/atharok/btremote/presentation/services/BluetoothHidService.kt
+index 302fb72..0deb9d8 100644
+--- a/app/src/main/java/com/atharok/btremote/presentation/services/BluetoothHidService.kt
++++ b/app/src/main/java/com/atharok/btremote/presentation/services/BluetoothHidService.kt
+@@ -48,6 +48,7 @@ class BluetoothHidService : Service() {
+     private lateinit var notificationManager: NotificationManager
+     private var job: Job? = null
+     private var currentConnectionState = STATE_DISCONNECTED
++    private var currentDeviceName = ""
+ 
+     override fun onCreate() {
+         super.onCreate()
+@@ -57,12 +58,13 @@ class BluetoothHidService : Service() {
+             useCase.getDeviceHidConnectionState().collect {
+                 when(it.state) {
+                     STATE_CONNECTED -> {
+-                        if(currentConnectionState != STATE_CONNECTED) {
++                        if(currentConnectionState != STATE_CONNECTED || currentDeviceName != it.deviceName) {
+                             updateNotificationForConnectedState(
+                                 deviceName = it.deviceName,
+                                 showRemoteButtonsInNotification = useCase.showRemoteButtonsInNotification().first()
+                             )
+                             currentConnectionState = STATE_CONNECTED
++                            currentDeviceName = it.deviceName
+                         }
+                         MediaControlWidget().updateAll(this@BluetoothHidService)
+                     }
+diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt b/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
+index 105f7cc..aa60801 100644
+--- a/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
++++ b/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
+@@ -23,6 +23,7 @@ import android.view.accessibility.AccessibilityEvent
+ import android.view.accessibility.AccessibilityNodeInfo
+ import android.widget.Toast
+ import com.atharok.btremote.R
++import com.atharok.btremote.domain.repositories.HostSwitcher
+ import com.atharok.btremote.domain.usecases.BluetoothHidServiceUseCase
+ import com.atharok.btremote.domain.usecases.RemoteUseCase
+ import com.atharok.btremote.presentation.services.mouseTrap.ArrowHider
+@@ -85,6 +86,7 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+     private val handler = Handler(Looper.getMainLooper())
+     private val trapKeyDetector = TrapKeyDetector()
+     private val hostInput = HostInput { id, bytes -> remoteUseCase.sendReport(id, bytes) }
++    private val hostSwitcher: HostSwitcher get() = remoteUseCase.hostSwitcher
+     private val touchGestures = TouchGestures(this)
+     private val screenContent = ScreenContent(this)
+ 
+@@ -138,6 +140,9 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+                     if (!isHostConnected) setTrapped(false)
+                 }
+             }
++            scope.launch {
++                hostSwitcher.trappedHostLost.collect { if (hostSwitcher.isTrappedHostLost()) moveOn() }
++            }
+         }
+         MouseTrapController.attach(this)
+         refresh()
+@@ -161,11 +166,12 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+         inputManager.unregisterInputDeviceListener(inputDeviceListener)
+         unregisterReceiver(screenReceiver)
+         handler.removeCallbacksAndMessages(null)
+-        isTrapped = false
+         isPaused = false
+         leaveKeyboardMode()
+         stopFreeMouse()
+         hostInput.releaseAll()
++        if (isTrapped) hostSwitcher.endTrap()
++        isTrapped = false
+         removeCapture()
+     }
+ 
+@@ -187,17 +193,44 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+         }
+         isTrapped = trapped
+         releaseButtons()
+-        if (!trapped) hostInput.releaseAll()
++        val hostName = if (trapped) {
++            hostSwitcher.startTrap()
++        } else {
++            hostInput.releaseAll() // before the end, or it would go to another host
++            hostSwitcher.endTrap()
++            null
++        }
+         resume()
+         if (trapped) hidePointer()
+-        Toast.makeText(
+-            this,
+-            getString(
+-                if (trapped) R.string.mouse_trap_captured else R.string.mouse_trap_released,
+-                HidKeyCodes.name(settings.trapKeyId, joinModifierSides = true)
+-            ),
+-            Toast.LENGTH_SHORT
+-        ).show()
++        if (hostName != null) {
++            showHostToast(hostName)
++        } else {
++            showToast(getString(if (trapped) R.string.mouse_trap_captured else R.string.mouse_trap_released, trapKeyName()))
++        }
++    }
++
++    /** Lets go of everything held, then passes the input on to the next host, or ends the trap after the last. */
++    private fun moveOn() {
++        if (!isTrapped) return
++        ignoredButtons = ignoredButtons or buttonState
++        releaseButtons()
++        hostInput.releaseAll()
++        val hostName = hostSwitcher.selectNextHost()
++        if (hostName != null) showHostToast(hostName) else setTrapped(false)
++    }
++
++    private fun trapKeyName() = HidKeyCodes.name(settings.trapKeyId, joinModifierSides = true)
++
++    /** Says which of several hosts gets the input now. */
++    private fun showHostToast(hostName: String) =
++        showToast(getString(R.string.mouse_trap_host, hostName, trapKeyName()))
++
++    private var toast: Toast? = null
++
++    /** Replaces the last message, so quick presses of the trap key don't queue up old ones. */
++    private fun showToast(text: String) {
++        toast?.cancel()
++        toast = Toast.makeText(this, text, Toast.LENGTH_SHORT).also { it.show() }
+     }
+ 
+     /** Adds or removes the capturing window to match the current state. */
+@@ -482,7 +515,7 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+         }
+         // While not trapped the keys are for the app below, which needs the focus to get them.
+         if (!isTrapped && !consumed && !toggle && HidKeyCodes.isSendable(keyId)) letAppBelowReceiveKeys()
+-        if (toggle && isScreenOn) setTrapped(!isTrapped)
++        if (toggle && isScreenOn) if (isTrapped) moveOn() else setTrapped(true)
+         return consumed
+     }
+ 
+@@ -520,6 +553,8 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+     // ---- Mouse ----
+ 
+     private var buttonState = 0
++    /** Held when the host changed. They must not be pressed on the next one, so they wait to be let go. */
++    private var ignoredButtons = 0
+ 
+     private fun onMouse(event: MotionEvent): Boolean {
+         if (!event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) return false
+@@ -569,7 +604,8 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+ 
+     private fun onMouse(buttons: Int, dx: Float, dy: Float, wheel: Float) {
+         val previousButtons = buttonState
+-        buttonState = buttons
++        ignoredButtons = ignoredButtons and buttons
++        buttonState = buttons and ignoredButtons.inv()
+         if (buttonState != previousButtons) trapKeyDetector.onMouseButton()
+         if (isTrapped) moveHostMouse(dx, dy, wheel) else movePhonePointer(previousButtons, dx, dy, wheel)
+     }
+diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/HostInput.kt b/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/HostInput.kt
+index f2f68ff..a97b17d 100644
+--- a/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/HostInput.kt
++++ b/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/HostInput.kt
+@@ -2,6 +2,9 @@ package com.atharok.btremote.presentation.services.mouseTrap
+ 
+ import com.atharok.btremote.common.utils.KEYBOARD_REPORT_ID
+ import com.atharok.btremote.common.utils.MOUSE_REPORT_ID
++import com.atharok.btremote.common.utils.MOUSE_REPORT_MAX_MOVE
++import com.atharok.btremote.common.utils.MOUSE_REPORT_MAX_WHEEL
++import com.atharok.btremote.common.utils.mouseReport
+ import com.atharok.btremote.ui.views.mouse.HidKeyCodes
+ 
+ /** Turns trapped mouse and keyboard input into HID reports for the connected Bluetooth host. */
+@@ -9,8 +12,8 @@ internal class HostInput(private val sendReport: (id: Int, bytes: ByteArray) ->
+ 
+     // ---- Mouse ----
+ 
+-    // What doesn't fit in a report (up to one more report's worth) is carried into the next one, so
+-    // fast movements and fine wheel steps aren't lost.
++    // Fractions of a count, and wheel steps that don't fit, are carried into the next report, so slow
++    // movements and fine wheel steps aren't lost.
+     private var remainderX = 0f
+     private var remainderY = 0f
+     private var remainderWheel = 0f
+@@ -20,15 +23,15 @@ internal class HostInput(private val sendReport: (id: Int, bytes: ByteArray) ->
+         val totalX = x + remainderX
+         val totalY = y + remainderY
+         val totalWheel = wheel + remainderWheel
+-        val xInt = totalX.toInt().coerceIn(-127, 127)
+-        val yInt = totalY.toInt().coerceIn(-127, 127)
+-        val wheelInt = totalWheel.toInt().coerceIn(-127, 127)
+-        remainderX = (totalX - xInt).coerceIn(-127f, 127f)
+-        remainderY = (totalY - yInt).coerceIn(-127f, 127f)
++        val xInt = totalX.toInt().coerceIn(-MOUSE_REPORT_MAX_MOVE, MOUSE_REPORT_MAX_MOVE)
++        val yInt = totalY.toInt().coerceIn(-MOUSE_REPORT_MAX_MOVE, MOUSE_REPORT_MAX_MOVE)
++        val wheelInt = totalWheel.toInt().coerceIn(-MOUSE_REPORT_MAX_WHEEL, MOUSE_REPORT_MAX_WHEEL)
++        remainderX = (totalX - xInt).coerceIn(-1f, 1f)
++        remainderY = (totalY - yInt).coerceIn(-1f, 1f)
+         remainderWheel = (totalWheel - wheelInt).coerceIn(-127f, 127f)
+         if (buttons == this.buttons && xInt == 0 && yInt == 0 && wheelInt == 0) return
+         this.buttons = buttons
+-        sendReport(MOUSE_REPORT_ID, byteArrayOf(buttons.toByte(), xInt.toByte(), yInt.toByte(), wheelInt.toByte()))
++        sendReport(MOUSE_REPORT_ID, mouseReport(buttons, xInt, yInt, wheelInt))
+     }
+ 
+     fun releaseButtons() {
+diff --git a/app/src/main/java/com/atharok/btremote/presentation/viewmodel/RemoteViewModel.kt b/app/src/main/java/com/atharok/btremote/presentation/viewmodel/RemoteViewModel.kt
+index 835e9f0..0e521f2 100644
+--- a/app/src/main/java/com/atharok/btremote/presentation/viewmodel/RemoteViewModel.kt
++++ b/app/src/main/java/com/atharok/btremote/presentation/viewmodel/RemoteViewModel.kt
+@@ -4,7 +4,10 @@ import androidx.lifecycle.ViewModel
+ import androidx.lifecycle.viewModelScope
+ import com.atharok.btremote.common.utils.KEYBOARD_REPORT_ID
+ import com.atharok.btremote.common.utils.MOUSE_REPORT_ID
++import com.atharok.btremote.common.utils.MOUSE_REPORT_MAX_MOVE
+ import com.atharok.btremote.common.utils.REMOTE_REPORT_ID
++import com.atharok.btremote.common.utils.mouseReport
++import com.atharok.btremote.domain.entities.ConnectedHost
+ import com.atharok.btremote.domain.entities.remoteInput.MouseAction
+ import com.atharok.btremote.domain.entities.remoteInput.keyboard.virtualKeyboard.VirtualKeyboardLayout
+ import com.atharok.btremote.domain.entities.settings.RemoteSettings
+@@ -12,6 +15,7 @@ import com.atharok.btremote.domain.usecases.RemoteUseCase
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.Job
+ import kotlinx.coroutines.flow.Flow
++import kotlinx.coroutines.flow.StateFlow
+ import kotlinx.coroutines.launch
+ import kotlin.math.roundToInt
+ 
+@@ -27,6 +31,12 @@ class RemoteViewModel(
+ 
+     fun disconnectDevice() = useCase.disconnectDevice()
+ 
++    // ---- Hosts ----
++
++    val connectedHosts: StateFlow<List<ConnectedHost>> get() = useCase.getConnectedHosts()
++
++    fun selectHost(address: String) = useCase.selectHost(address)
++
+     // ---- Send ----
+ 
+     fun sendReport(id: Int, bytes: ByteArray): Boolean {
+@@ -45,12 +55,11 @@ class RemoteViewModel(
+     val sendMouseReport: (MouseAction, Float, Float, Float) -> Unit = { input, x, y, wheel ->
+         val totalX = x + mouseRemainderX
+         val totalY = y + mouseRemainderY
+-        val xInt = totalX.toInt().coerceIn(-127, 127)
+-        val yInt = totalY.toInt().coerceIn(-127, 127)
++        val xInt = totalX.toInt().coerceIn(-MOUSE_REPORT_MAX_MOVE, MOUSE_REPORT_MAX_MOVE)
++        val yInt = totalY.toInt().coerceIn(-MOUSE_REPORT_MAX_MOVE, MOUSE_REPORT_MAX_MOVE)
+         mouseRemainderX = (totalX - xInt).coerceIn(-1f, 1f)
+         mouseRemainderY = (totalY - yInt).coerceIn(-1f, 1f)
+-        val bytes: ByteArray = byteArrayOf(input.byte, xInt.toByte(), yInt.toByte(), wheel.roundToInt().toByte())
+-        sendReport(MOUSE_REPORT_ID, bytes)
++        sendReport(MOUSE_REPORT_ID, mouseReport(input.byte.toInt(), xInt, yInt, wheel.roundToInt()))
+     }
+ 
+     // Keyboard
+diff --git a/app/src/main/java/com/atharok/btremote/ui/screens/DevicesSelectionScreen.kt b/app/src/main/java/com/atharok/btremote/ui/screens/DevicesSelectionScreen.kt
+index 284fd3f..9421a15 100644
+--- a/app/src/main/java/com/atharok/btremote/ui/screens/DevicesSelectionScreen.kt
++++ b/app/src/main/java/com/atharok/btremote/ui/screens/DevicesSelectionScreen.kt
+@@ -13,8 +13,10 @@ import androidx.compose.foundation.layout.RowScope
+ import androidx.compose.foundation.layout.fillMaxSize
+ import androidx.compose.foundation.layout.fillMaxWidth
+ import androidx.compose.foundation.layout.padding
++import androidx.compose.foundation.layout.size
+ import androidx.compose.foundation.lazy.LazyColumn
+ import androidx.compose.foundation.lazy.items
++import androidx.compose.material3.CircularProgressIndicator
+ import androidx.compose.material3.Icon
+ import androidx.compose.material3.MaterialTheme
+ import androidx.compose.material3.SnackbarHost
+@@ -350,6 +352,7 @@ private fun InfoView(
+                     text = stringResource(R.string.information),
+                     maxLines = 1
+                 )
++                if (bleStatus == BleStatus.Visible) CircularProgressIndicator(modifier = Modifier.size(24.dp))
+             }
+             TextNormalSecondary(
+                 text = when (bleStatus) {
+diff --git a/app/src/main/java/com/atharok/btremote/ui/screens/MouseTrapScreen.kt b/app/src/main/java/com/atharok/btremote/ui/screens/MouseTrapScreen.kt
+index ffdc0af..4b826d7 100644
+--- a/app/src/main/java/com/atharok/btremote/ui/screens/MouseTrapScreen.kt
++++ b/app/src/main/java/com/atharok/btremote/ui/screens/MouseTrapScreen.kt
+@@ -5,6 +5,7 @@ import android.content.Intent
+ import android.provider.Settings
+ import android.view.KeyEvent
+ import androidx.activity.compose.BackHandler
++import androidx.compose.foundation.clickable
+ import androidx.compose.foundation.focusable
+ import androidx.compose.foundation.layout.Arrangement
+ import androidx.compose.foundation.layout.Box
+@@ -25,6 +26,7 @@ import androidx.compose.material3.HorizontalDivider
+ import androidx.compose.material3.Icon
+ import androidx.compose.material3.MaterialTheme
+ import androidx.compose.material3.OutlinedButton
++import androidx.compose.material3.RadioButton
+ import androidx.compose.material3.Slider
+ import androidx.compose.material3.Switch
+ import androidx.compose.material3.Text
+@@ -88,6 +90,7 @@ fun MouseTrapScreen(
+     val store = remember { MouseTrapSettingsStore.get(context) }
+     val settings by store.settings.collectAsStateWithLifecycle()
+ 
++    val connectedHosts by remoteViewModel.connectedHosts.collectAsStateWithLifecycle()
+     val isServiceRunning by MouseTrapController.isServiceRunning.collectAsStateWithLifecycle()
+     var keyRecording: KeyRecording? by remember { mutableStateOf(null) }
+ 
+@@ -127,6 +130,32 @@ fun MouseTrapScreen(
+                 }
+             )
+ 
++            // ---- Connected devices ----
++            SectionTitle(stringResource(R.string.mouse_trap_hosts))
++            Text(
++                text = stringResource(
++                    R.string.mouse_trap_hosts_description,
++                    HidKeyCodes.name(settings.trapKeyId, joinModifierSides = true)
++                ),
++                style = MaterialTheme.typography.bodyMedium
++            )
++            connectedHosts.forEach { host ->
++                Row(
++                    verticalAlignment = Alignment.CenterVertically,
++                    modifier = Modifier
++                        .fillMaxWidth()
++                        .clickable { remoteViewModel.selectHost(host.address) }
++                ) {
++                    RadioButton(
++                        selected = host.isSelected,
++                        onClick = { remoteViewModel.selectHost(host.address) }
++                    )
++                    Text(host.name)
++                }
++            }
++
++            HorizontalDivider()
++
+             // ---- Trap key ----
+             SectionTitle(stringResource(R.string.mouse_trap_trap_key))
+             KeyRow(
+diff --git a/app/src/main/res/values-de/strings.xml b/app/src/main/res/values-de/strings.xml
+index 00cb5c4..8582c4e 100644
+--- a/app/src/main/res/values-de/strings.xml
++++ b/app/src/main/res/values-de/strings.xml
+@@ -207,4 +207,7 @@
+     <string name="mouse_trap_open_accessibility">Bedienungshilfen öffnen</string>
+     <string name="mouse_trap_accessibility_description">Fängt Maus und Tastatur, die am Handy angeschlossen sind, und schickt ihre Eingaben an das verbundene Bluetooth-Gerät. Auf dem Handy zeigt der Dienst einen eigenen Mauszeiger und macht aus Klicks Berührungen.\n\nSolange der Dienst an ist, sieht er alle Tastendrücke angeschlossener Tastaturen. Er speichert sie nicht und schickt sie nur an das verbundene Gerät, solange die Tastatur gefangen ist. Den Bildschirminhalt schaut er nur an, um Eingabefelder und die Bildschirmtastatur zu erkennen, und speichert oder verschickt ihn nicht.</string>
+     <string name="mouse_trap_accessibility_label">Mouse Trap</string>
++    <string name="mouse_trap_host">Steuert jetzt %1$s. Weiter mit %2$s.</string>
++    <string name="mouse_trap_hosts">Verbundene Geräte</string>
++    <string name="mouse_trap_hosts_description">Mit %1$s wechselst du vom Handy der Reihe nach zu jedem verbundenen Gerät und wieder zurück. Das ausgewählte kommt zuerst. Um ein Gerät hinzuzufügen, koppel dieses Handy in dessen Bluetooth-Einstellungen.</string>
+ </resources>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 6d87176..a7f5d4b 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -314,4 +314,7 @@
+     <string name="mouse_trap_open_accessibility">Open accessibility settings</string>
+     <string name="mouse_trap_accessibility_description">Captures the mouse and keyboard attached to the phone and sends their input to the connected Bluetooth device. On the phone, the service shows its own mouse pointer and turns clicks into touches.\n\nWhile it is on, the service sees all key presses of attached keyboards. It does not store them, and only sends them to the connected device while the keyboard is trapped. It looks at the content of the screen only to notice text fields and the on-screen keyboard, and neither stores nor sends it.</string>
+     <string name="mouse_trap_accessibility_label">Mouse Trap</string>
++    <string name="mouse_trap_host">Controlling %1$s. Press %2$s to move on.</string>
++    <string name="mouse_trap_hosts">Connected devices</string>
++    <string name="mouse_trap_hosts_description">Press %1$s to go from the phone to each connected device and back. It starts with the selected one. To add a device, pair this phone from its Bluetooth settings.</string>
+ </resources>
+diff --git a/app/src/test/java/com/atharok/btremote/HostCycleTest.kt b/app/src/test/java/com/atharok/btremote/HostCycleTest.kt
+new file mode 100644
+index 0000000..4d0cf5a
+--- /dev/null
++++ b/app/src/test/java/com/atharok/btremote/HostCycleTest.kt
+@@ -0,0 +1,126 @@
++package com.atharok.btremote
++
++import com.atharok.btremote.data.bluetooth.HostCycle
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class HostCycleTest {
++    private fun cycle(vararg hosts: String) = HostCycle<String>().apply { hosts.forEach { add(it) } }
++
++    @Test
++    fun oneHostGoesStraightBackToThePhone() {
++        val cycle = cycle("A")
++        cycle.start()
++        assertEquals("A", cycle.active)
++        assertNull(cycle.next())
++    }
++
++    @Test
++    fun goesThroughAllHostsAndStartsOver() {
++        val cycle = cycle("A", "B", "C")
++        repeat(2) {
++            cycle.start()
++            assertEquals("A", cycle.active)
++            assertEquals("B", cycle.next())
++            assertEquals("C", cycle.next())
++            assertNull(cycle.next())
++            cycle.end()
++        }
++    }
++
++    @Test
++    fun startsWithTheSelectedHost() {
++        val cycle = cycle("A", "B", "C")
++        cycle.select("B")
++        assertEquals("B", cycle.active)
++        cycle.start()
++        assertEquals("C", cycle.next())
++        assertEquals("A", cycle.next())
++        assertNull(cycle.next())
++        cycle.end()
++        assertEquals("B", cycle.active)
++    }
++
++    @Test
++    fun lostHostPassesOnToTheNextOne() {
++        val cycle = cycle("A", "B", "C")
++        cycle.start()
++        assertTrue(cycle.remove("A"))
++        assertTrue(cycle.isTrappedHostLost)
++        assertNull(cycle.active) // nobody gets the input until the trap has moved on
++        assertEquals("B", cycle.next())
++        assertFalse(cycle.isTrappedHostLost)
++        assertEquals("C", cycle.next())
++        assertNull(cycle.next())
++    }
++
++    @Test
++    fun lostLastHostPassesOnToThePhone() {
++        val cycle = cycle("A", "B")
++        cycle.start()
++        cycle.next()
++        assertTrue(cycle.remove("B"))
++        assertNull(cycle.next())
++        cycle.end()
++        assertEquals("A", cycle.active)
++    }
++
++    @Test
++    fun lostOnlyHostPassesOnToThePhone() {
++        val cycle = cycle("A")
++        cycle.start()
++        assertTrue(cycle.remove("A"))
++        assertNull(cycle.next())
++        cycle.end()
++        assertNull(cycle.active)
++    }
++
++    @Test
++    fun lostSelectedHostKeepsTheRound() {
++        val cycle = cycle("A", "B", "C")
++        cycle.select("B")
++        cycle.start()
++        assertTrue(cycle.remove("B"))
++        assertEquals("C", cycle.next())
++        assertEquals("A", cycle.next())
++        assertNull(cycle.next())
++    }
++
++    @Test
++    fun severalHostsLostAtOnce() {
++        val cycle = cycle("A", "B", "C")
++        cycle.start()
++        assertTrue(cycle.remove("A"))
++        assertFalse(cycle.remove("B"))
++        assertEquals("C", cycle.next())
++        assertTrue(cycle.remove("C"))
++        assertNull(cycle.next())
++    }
++
++    @Test
++    fun otherHostsCanComeAndGoWhileTrapped() {
++        val cycle = cycle("A", "B", "C")
++        cycle.start()
++        assertFalse(cycle.remove("B"))
++        cycle.add("D")
++        assertEquals("A", cycle.active)
++        assertEquals("C", cycle.next())
++        assertFalse(cycle.remove("A"))
++        assertEquals("C", cycle.active)
++        assertEquals("D", cycle.next())
++        assertNull(cycle.next())
++    }
++
++    @Test
++    fun withoutTrapAnotherHostTakesOver() {
++        val cycle = cycle("A", "B")
++        assertFalse(cycle.remove("A"))
++        assertEquals("B", cycle.active)
++        assertFalse(cycle.remove("B"))
++        assertNull(cycle.active)
++        assertNull(cycle.next())
++    }
++}
+diff --git a/app/src/test/java/com/atharok/btremote/LeReportQueueTest.kt b/app/src/test/java/com/atharok/btremote/LeReportQueueTest.kt
+new file mode 100644
+index 0000000..262fa3c
+--- /dev/null
++++ b/app/src/test/java/com/atharok/btremote/LeReportQueueTest.kt
+@@ -0,0 +1,82 @@
++package com.atharok.btremote
++
++import com.atharok.btremote.common.utils.KEYBOARD_REPORT_ID
++import com.atharok.btremote.common.utils.MOUSE_REPORT_ID
++import com.atharok.btremote.common.utils.mouseReport
++import com.atharok.btremote.data.bluetooth.LeReportQueue
++import org.junit.Assert.assertEquals
++import org.junit.Test
++
++class LeReportQueueTest {
++    private var time = 0L
++    private var accepts = true
++    private val sent = mutableListOf<Pair<Int, List<Byte>>>()
++    private val queue = LeReportQueue({ time }, { id, bytes ->
++        if (accepts) sent.add(id to bytes.toList())
++        accepts
++    })
++
++    private fun mouse(buttons: Int, x: Int, y: Int = 0, wheel: Int = 0) =
++        MOUSE_REPORT_ID to mouseReport(buttons, x, y, wheel).toList()
++
++    private fun key(code: Int) = KEYBOARD_REPORT_ID to listOf(0.toByte(), code.toByte())
++
++    private fun move(buttons: Int, x: Int, y: Int = 0, wheel: Int = 0) =
++        queue.offer(MOUSE_REPORT_ID, mouseReport(buttons, x, y, wheel))
++
++    @Test
++    fun sendsRightAwayWhenIdle() {
++        move(0, 1)
++        queue.onSent()
++        move(0, 2)
++        assertEquals(listOf(mouse(0, 1), mouse(0, 2)), sent)
++    }
++
++    @Test
++    fun addsUpMovementsWhileBusy() {
++        move(0, 1)
++        move(0, 300, -5, 1)
++        move(0, -700, -5, 1)
++        assertEquals(listOf(mouse(0, 1)), sent)
++        queue.onSent()
++        assertEquals(listOf(mouse(0, 1), mouse(0, -400, -10, 2)), sent)
++    }
++
++    @Test
++    fun keepsClicksAndKeysInOrder() {
++        move(0, 1)
++        move(1, 0)
++        move(0, 0)
++        queue.offer(KEYBOARD_REPORT_ID, byteArrayOf(0, 4))
++        queue.offer(KEYBOARD_REPORT_ID, byteArrayOf(0, 0))
++        move(0, 5)
++        repeat(6) { queue.onSent() }
++        assertEquals(listOf(mouse(0, 1), mouse(1, 0), mouse(0, 0), key(4), key(0), mouse(0, 5)), sent)
++    }
++
++    @Test
++    fun doesNotMergePastTheReportLimit() {
++        move(0, 0)
++        move(0, 32767)
++        move(0, 1)
++        repeat(3) { queue.onSent() }
++        assertEquals(listOf(mouse(0, 0), mouse(0, 32767), mouse(0, 1)), sent)
++    }
++
++    @Test
++    fun retriesRefusedReports() {
++        accepts = false
++        move(0, 1)
++        accepts = true
++        move(0, 2)
++        assertEquals(listOf(mouse(0, 3)), sent)
++    }
++
++    @Test
++    fun recoversFromAMissingConfirmation() {
++        move(0, 1)
++        time = 1000
++        move(0, 2)
++        assertEquals(listOf(mouse(0, 1), mouse(0, 2)), sent)
++    }
++}
+diff --git a/app/src/test/java/com/atharok/btremote/MouseReportTest.kt b/app/src/test/java/com/atharok/btremote/MouseReportTest.kt
+new file mode 100644
+index 0000000..39977c8
+--- /dev/null
++++ b/app/src/test/java/com/atharok/btremote/MouseReportTest.kt
+@@ -0,0 +1,67 @@
++package com.atharok.btremote
++
++import com.atharok.btremote.common.utils.MOUSE_REPORT_ID
++import com.atharok.btremote.common.utils.bluetoothHidDescriptor
++import com.atharok.btremote.common.utils.mouseReport
++import com.atharok.btremote.domain.entities.remoteInput.PhysicalVolumeButtonAction
++import com.atharok.btremote.presentation.services.mouseTrap.HostInput
++import org.junit.Assert.assertArrayEquals
++import org.junit.Assert.assertEquals
++import org.junit.Test
++
++class MouseReportTest {
++
++    private fun bytes(vararg values: Int) = ByteArray(values.size) { values[it].toByte() }
++
++    /** Sizes in bits of the input fields the descriptor declares for a report. */
++    private fun fieldSizes(reportId: Int): List<Int> {
++        val sizes = mutableListOf<Int>()
++        var id = 0
++        var size = 0
++        var count = 0
++        var i = 0
++        while (i < bluetoothHidDescriptor.size) {
++            val prefix = bluetoothHidDescriptor[i].toInt() and 0xFF
++            val length = if (prefix and 3 == 3) 4 else prefix and 3
++            val value = if (length > 0) bluetoothHidDescriptor[i + 1].toInt() and 0xFF else 0
++            when (prefix and 0xFC) {
++                0x84 -> id = value
++                0x74 -> size = value
++                0x94 -> count = value
++                0x80 -> if (id == reportId) repeat(count) { sizes.add(size) }
++            }
++            i += 1 + length
++        }
++        return sizes
++    }
++
++    @Test
++    fun reportMatchesDescriptor() {
++        assertEquals(listOf(1, 1, 1, 5, 16, 16, 8), fieldSizes(MOUSE_REPORT_ID))
++        assertEquals(fieldSizes(MOUSE_REPORT_ID).sum() / 8, mouseReport(0).size)
++    }
++
++    @Test
++    fun encodesLittleEndianAndClamps() {
++        assertArrayEquals(bytes(1, 0x2C, 0x01, 0xD4, 0xFE, 0xFF), mouseReport(1, 300, -300, -1))
++        assertArrayEquals(bytes(0, 0xFF, 0x7F, 0x01, 0x80, 0x7F), mouseReport(0, 99999, -99999, 999))
++    }
++
++    @Test
++    fun volumeButtonClicksUseTheSameLayout() {
++        PhysicalVolumeButtonAction.entries.filter { it.hidReportId == MOUSE_REPORT_ID }.forEach {
++            assertEquals(6, it.pressedBytes.size)
++            assertArrayEquals(mouseReport(0), it.releasedBytes)
++        }
++    }
++
++    @Test
++    fun trappedMouseKeepsFastMovementsAndFractions() {
++        val sent = mutableListOf<ByteArray>()
++        val hostInput = HostInput { _, bytes -> sent.add(bytes) }
++        hostInput.mouse(0, 1000f, 0.5f, 0f)
++        hostInput.mouse(0, 0f, 0.5f, 0f)
++        assertArrayEquals(mouseReport(0, x = 1000), sent[0])
++        assertArrayEquals(mouseReport(0, y = 1), sent[1])
++    }
++}
+diff --git a/app/src/test/java/com/atharok/btremote/ReportQueueTest.kt b/app/src/test/java/com/atharok/btremote/ReportQueueTest.kt
+deleted file mode 100644
+index e5561a5..0000000
+--- a/app/src/test/java/com/atharok/btremote/ReportQueueTest.kt
++++ /dev/null
+@@ -1,47 +0,0 @@
+-package com.atharok.btremote.data.bluetooth.ble
+-
+-import com.atharok.btremote.common.utils.KEYBOARD_REPORT_ID
+-import com.atharok.btremote.common.utils.MOUSE_REPORT_ID
+-import org.junit.Assert.assertEquals
+-import org.junit.Test
+-
+-class ReportQueueTest {
+-    private val queue = ReportQueue()
+-
+-    private fun mouse(vararg bytes: Int) = queue.add(MOUSE_REPORT_ID, ByteArray(bytes.size) { bytes[it].toByte() })
+-
+-    private fun drain() = generateSequence { queue.next() }.map { it.id to it.bytes.toList().map(Byte::toInt) }.toList()
+-
+-    @Test
+-    fun `waiting movements are added up`() {
+-        repeat(10) { mouse(0, 5, -3, 1) }
+-        assertEquals(listOf(MOUSE_REPORT_ID to listOf(0, 50, -30, 10)), drain())
+-    }
+-
+-    @Test
+-    fun `no movement is lost when the sum doesn't fit in a report`() {
+-        repeat(3) { mouse(0, 100, 0, 0) }
+-        assertEquals(300, drain().sumOf { it.second[1] })
+-    }
+-
+-    @Test
+-    fun `clicks and keys keep their order`() {
+-        mouse(0, 1, 0, 0)
+-        mouse(1, 0, 0, 0)
+-        mouse(0, 0, 0, 0)
+-        queue.add(KEYBOARD_REPORT_ID, byteArrayOf(0, 4))
+-        queue.add(KEYBOARD_REPORT_ID, byteArrayOf(0, 0))
+-        mouse(0, 2, 0, 0)
+-        assertEquals(
+-            listOf(
+-                MOUSE_REPORT_ID to listOf(0, 1, 0, 0),
+-                MOUSE_REPORT_ID to listOf(1, 0, 0, 0),
+-                MOUSE_REPORT_ID to listOf(0, 0, 0, 0),
+-                KEYBOARD_REPORT_ID to listOf(0, 4),
+-                KEYBOARD_REPORT_ID to listOf(0, 0),
+-                MOUSE_REPORT_ID to listOf(0, 2, 0, 0)
+-            ),
+-            drain()
+-        )
+-    }
+-}

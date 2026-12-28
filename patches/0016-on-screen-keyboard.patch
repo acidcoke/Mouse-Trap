@@ -1,0 +1,365 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 20:43:12 +0000
+Subject: [PATCH] Open the on-screen keyboard with the own pointer
+
+The keyboard only opens for the window that has the focus, which was the
+capturing window. A click on a text field now hands the focus over, and
+while the keyboard is open the mouse is read without capturing it.
+
+diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt b/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
+index ae46119..ab2eaee 100644
+--- a/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
++++ b/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
+@@ -17,6 +17,7 @@ import android.view.Display
+ import android.view.InputDevice
+ import android.view.KeyEvent
+ import android.view.MotionEvent
++import android.view.ViewConfiguration
+ import android.view.WindowManager
+ import android.view.accessibility.AccessibilityEvent
+ import android.widget.Toast
+@@ -27,6 +28,7 @@ import com.atharok.btremote.presentation.services.mouseTrap.CaptureOverlay
+ import com.atharok.btremote.presentation.services.mouseTrap.HostInput
+ import com.atharok.btremote.presentation.services.mouseTrap.MouseTrapController
+ import com.atharok.btremote.presentation.services.mouseTrap.PointerOverlay
++import com.atharok.btremote.presentation.services.mouseTrap.ScreenContent
+ import com.atharok.btremote.presentation.services.mouseTrap.TouchGestures
+ import com.atharok.btremote.presentation.services.mouseTrap.TrapKeyDetector
+ import com.atharok.btremote.ui.views.mouse.HidKeyCodes
+@@ -38,6 +40,7 @@ import kotlinx.coroutines.SupervisorJob
+ import kotlinx.coroutines.cancel
+ import kotlinx.coroutines.launch
+ import org.koin.android.ext.android.inject
++import kotlin.math.hypot
+ 
+ /** How long the app below keeps the focus after the last key typed on the phone. */
+ private const val TYPING_MILLIS = 2_000L
+@@ -49,6 +52,12 @@ private const val BACK_MILLIS = 400L
+ /** How long the focus must be gone before the trap ends. */
+ private const val FOCUS_LOST_MILLIS = 300L
+ 
++/** Time the app below gets to take the focus before it is tapped. */
++private const val KEYBOARD_TAP_DELAY_MILLIS = 200L
++/** Time the on-screen keyboard gets to appear, and how often to look whether it is still open. */
++private const val KEYBOARD_OPEN_MILLIS = 1_500L
++private const val KEYBOARD_CHECK_MILLIS = 300L
++
+ private const val SCROLL_STEP_DP = 90
+ 
+ /**
+@@ -67,6 +76,7 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+     private val trapKeyDetector = TrapKeyDetector()
+     private val hostInput = HostInput { id, bytes -> remoteUseCase.sendReport(id, bytes) }
+     private val touchGestures = TouchGestures(this)
++    private val screenContent = ScreenContent(this)
+ 
+     private lateinit var windowManager: WindowManager
+     private lateinit var inputManager: InputManager
+@@ -83,6 +93,12 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+     private var isScreenOn = true
+     /** The capture is paused so that the app below gets the focus (typing, back). */
+     private var isPaused = false
++    /**
++     * The on-screen keyboard is in use. It only opens for the app that has the focus, so the mouse
++     * isn't captured then. Its events come through [onMotionEvent] instead, where Android also
++     * shows its own arrow.
++     */
++    private var isKeyboardMode = false
+     private var captureOverlay: CaptureOverlay? = null
+ 
+     // ---- Lifecycle ----
+@@ -139,11 +155,16 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+         handler.removeCallbacksAndMessages(null)
+         isTrapped = false
+         isPaused = false
++        leaveKeyboardMode()
+         hostInput.releaseAll()
+         removeCapture()
+     }
+ 
+-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
++    /** An app put the cursor into a text field by itself, e.g. when a search opens. */
++    override fun onAccessibilityEvent(event: AccessibilityEvent) {
++        if (event.eventType != AccessibilityEvent.TYPE_VIEW_FOCUSED) return
++        if (captureOverlay != null && !isTrapped && event.source?.isEditable == true) enterKeyboardMode()
++    }
+ 
+     override fun onInterrupt() {}
+ 
+@@ -176,7 +197,8 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+         val canCapture = hasMouse && isScreenOn && !MouseTrapController.isSuspended &&
+                 (isTrapped || settings.phonePointer)
+         if (!canCapture) hidePointer()
+-        if (!canCapture || isPaused) {
++        if (!canCapture || isTrapped) leaveKeyboardMode()
++        if (!canCapture || isPaused || isKeyboardMode) {
+             removeCapture()
+         } else if (captureOverlay == null) {
+             captureOverlay = CaptureOverlay(this, windowManager, ::onMouse, ::onCaptureChange, ::onFocusLost, ::onBack)
+@@ -214,8 +236,8 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+ 
+     private fun onCaptureLost() {
+         releaseButtons()
+-        // It stays during a pause, because the capture comes back by itself.
+-        if (!isPaused) hidePointer()
++        // It stays if the capture comes back by itself.
++        if (!isPaused && !isKeyboardMode) hidePointer()
+     }
+ 
+     private fun pause(millis: Long) {
+@@ -234,6 +256,42 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+ 
+     private val resumeRunnable = Runnable { resume() }
+ 
++    // ---- On-screen keyboard ----
++
++    private fun enterKeyboardMode() {
++        if (isKeyboardMode) return
++        isKeyboardMode = true
++        refresh()
++        listenToMouse(true)
++        handler.postDelayed(keyboardCheckRunnable, KEYBOARD_OPEN_MILLIS)
++    }
++
++    private fun leaveKeyboardMode() {
++        if (!isKeyboardMode) return
++        isKeyboardMode = false
++        handler.removeCallbacks(keyboardCheckRunnable)
++        listenToMouse(false)
++        releaseButtons()
++    }
++
++    private val keyboardCheckRunnable = object : Runnable {
++        override fun run() {
++            if (screenContent.isKeyboardOpen()) {
++                handler.postDelayed(this, KEYBOARD_CHECK_MILLIS)
++            } else {
++                leaveKeyboardMode()
++                refresh()
++            }
++        }
++    }
++
++    /** While on, all mouse events go to [onMotionEvent] and not to the app below. */
++    private fun listenToMouse(listen: Boolean) {
++        val info = serviceInfo ?: return // null while Android disconnects the service
++        info.motionEventSources = if (listen) InputDevice.SOURCE_MOUSE else 0
++        serviceInfo = info
++    }
++
+     // ---- Devices and screen ----
+ 
+     /** Whether a mouse (or another pointing device, like a touchpad) is attached to the phone. */
+@@ -340,10 +398,6 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+ 
+     private fun onMouse(event: MotionEvent): Boolean {
+         if (!event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) return false
+-        val previousButtons = buttonState
+-        buttonState = event.buttonState
+-        if (buttonState != previousButtons) trapKeyDetector.onMouseButton()
+-
+         var dx = 0f
+         var dy = 0f
+         var wheel = 0f
+@@ -361,10 +415,37 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+                 dy += event.y
+             }
+         }
+-        if (isTrapped) moveHostMouse(dx, dy, wheel) else movePhonePointer(previousButtons, dx, dy, wheel)
++        onMouse(event.buttonState, dx, dy, wheel)
+         return true
+     }
+ 
++    /** The mouse while it isn't captured, see [isKeyboardMode]. */
++    override fun onMotionEvent(event: MotionEvent) {
++        if (!isKeyboardMode) return
++        var dx = 0f
++        var dy = 0f
++        var wheel = 0f
++        when (event.actionMasked) {
++            MotionEvent.ACTION_SCROLL -> wheel = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
++            MotionEvent.ACTION_MOVE, MotionEvent.ACTION_HOVER_MOVE -> {
++                for (i in 0 until event.historySize) {
++                    dx += event.getHistoricalAxisValue(MotionEvent.AXIS_RELATIVE_X, i)
++                    dy += event.getHistoricalAxisValue(MotionEvent.AXIS_RELATIVE_Y, i)
++                }
++                dx += event.getAxisValue(MotionEvent.AXIS_RELATIVE_X)
++                dy += event.getAxisValue(MotionEvent.AXIS_RELATIVE_Y)
++            }
++        }
++        onMouse(event.buttonState, dx, dy, wheel)
++    }
++
++    private fun onMouse(buttons: Int, dx: Float, dy: Float, wheel: Float) {
++        val previousButtons = buttonState
++        buttonState = buttons
++        if (buttonState != previousButtons) trapKeyDetector.onMouseButton()
++        if (isTrapped) moveHostMouse(dx, dy, wheel) else movePhonePointer(previousButtons, dx, dy, wheel)
++    }
++
+     private fun moveHostMouse(dx: Float, dy: Float, wheel: Float) {
+         val settings = settings
+         var buttons = 0
+@@ -399,9 +480,9 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+         fun wasPressed(button: Int) = isDown(button) && previousButtons and button == 0
+ 
+         if (wasPressed(MotionEvent.BUTTON_PRIMARY)) {
+-            touchGestures.down(position)
++            pressLeft(position)
+         } else if (previousButtons and MotionEvent.BUTTON_PRIMARY != 0) {
+-            if (isDown(MotionEvent.BUTTON_PRIMARY)) touchGestures.move(position) else touchGestures.up(position)
++            if (isDown(MotionEvent.BUTTON_PRIMARY)) dragLeft(position) else releaseLeft(position)
+         }
+         if (wasPressed(MotionEvent.BUTTON_SECONDARY)) touchGestures.longPress(position)
+         if (wasPressed(MotionEvent.BUTTON_TERTIARY)) performGlobalAction(GLOBAL_ACTION_HOME)
+@@ -411,8 +492,57 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+         }
+     }
+ 
++    /** Where the left button went down on a text field, until it is clear whether it is a click. */
++    private var textFieldPress: Point? = null
++
++    private fun pressLeft(position: Point) {
++        if (isKeyboardMode || !screenContent.mayBeTextField(position)) {
++            touchGestures.down(position)
++            return
++        }
++        textFieldPress = position
++        handler.postDelayed(textFieldHoldRunnable, ViewConfiguration.getLongPressTimeout().toLong())
++    }
++
++    private fun dragLeft(position: Point) {
++        val start = textFieldPress
++        if (start != null) {
++            val distance = hypot((position.x - start.x).toFloat(), (position.y - start.y).toFloat())
++            if (distance <= ViewConfiguration.get(this).scaledTouchSlop) return
++            textFieldHoldRunnable.run()
++        }
++        touchGestures.move(position)
++    }
++
++    private fun releaseLeft(position: Point) {
++        val start = textFieldPress
++        if (start == null) {
++            touchGestures.up(position)
++            return
++        }
++        forgetTextFieldPress()
++        enterKeyboardMode()
++        handler.postDelayed({
++            touchGestures.down(start)
++            touchGestures.up(start)
++        }, KEYBOARD_TAP_DELAY_MILLIS)
++    }
++
++    /** It isn't a click but a long press or a drag, so the touch starts after all. */
++    private val textFieldHoldRunnable = Runnable {
++        val start = textFieldPress ?: return@Runnable
++        forgetTextFieldPress()
++        touchGestures.down(start)
++    }
++
++    private fun forgetTextFieldPress() {
++        textFieldPress = null
++        handler.removeCallbacks(textFieldHoldRunnable)
++    }
++
+     /** Lifts everything the mouse holds down, on the side it currently controls. */
+     private fun releaseButtons() {
++        forgetTextFieldPress()
+         if (buttonState and MotionEvent.BUTTON_PRIMARY != 0) touchGestures.up(pointerPosition())
+         buttonState = 0
+         pointer.isTouching = false
+diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/ScreenContent.kt b/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/ScreenContent.kt
+new file mode 100644
+index 0000000..bfa7701
+--- /dev/null
++++ b/app/src/main/java/com/atharok/btremote/presentation/services/mouseTrap/ScreenContent.kt
+@@ -0,0 +1,35 @@
++package com.atharok.btremote.presentation.services.mouseTrap
++
++import android.accessibilityservice.AccessibilityService
++import android.graphics.Point
++import android.graphics.Rect
++import android.view.accessibility.AccessibilityNodeInfo
++import android.view.accessibility.AccessibilityWindowInfo
++
++/** The little the service has to know about the screen to work with the on-screen keyboard. */
++internal class ScreenContent(private val service: AccessibilityService) {
++
++    fun isKeyboardOpen(): Boolean = service.windows.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
++
++    /** Whether a tap there may open the keyboard; also true if the app doesn't tell what is there. */
++    fun mayBeTextField(position: Point): Boolean {
++        val bounds = Rect()
++        val window = service.windows.sortedByDescending { it.layer }.firstOrNull {
++            it.getBoundsInScreen(bounds)
++            it.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY && bounds.contains(position.x, position.y)
++        } ?: return false
++        if (window.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) return false
++        val root = window.root ?: return true
++        return mayBeTextField(root, position, bounds)
++    }
++
++    private fun mayBeTextField(node: AccessibilityNodeInfo, position: Point, bounds: Rect): Boolean {
++        node.getBoundsInScreen(bounds)
++        if (!node.isVisibleToUser || !bounds.contains(position.x, position.y)) return false
++        if (node.isEditable) return true
++        if (node.childCount == 0) return node.className?.endsWith("WebView") == true
++        return (0 until node.childCount).any { index ->
++            node.getChild(index)?.let { mayBeTextField(it, position, bounds) } == true
++        }
++    }
++}
+diff --git a/app/src/main/res/values-de/strings.xml b/app/src/main/res/values-de/strings.xml
+index 2b8d91c..10d444f 100644
+--- a/app/src/main/res/values-de/strings.xml
++++ b/app/src/main/res/values-de/strings.xml
+@@ -202,9 +202,9 @@
+     <string name="mouse_trap_reset">Auf Standard zurücksetzen</string>
+     <string name="mouse_trap_phone_pointer">Mauszeiger auf dem Handy</string>
+     <string name="mouse_trap_phone_pointer_switch">Maus immer fangen und eigenen Zeiger zeigen</string>
+-    <string name="mouse_trap_phone_pointer_description">Linksklick tippt, Rechtsklick drückt lange, das Mausrad wischt, die mittlere Taste geht zum Startbildschirm. Schalte das aus, wenn du auf dem Handy die Bildschirmtastatur brauchst, solange eine Maus angeschlossen ist.</string>
++    <string name="mouse_trap_phone_pointer_description">Linksklick tippt, Rechtsklick drückt lange, das Mausrad wischt, die mittlere Taste geht zum Startbildschirm. Solange die Bildschirmtastatur offen ist, kann zusätzlich der Pfeil von Android erscheinen.</string>
+     <string name="mouse_trap_service_off">Schalte zuerst „Mouse Trap“ in den Bedienungshilfen ein.</string>
+     <string name="mouse_trap_open_accessibility">Bedienungshilfen öffnen</string>
+-    <string name="mouse_trap_accessibility_description">Fängt Maus und Tastatur, die am Handy angeschlossen sind, und schickt ihre Eingaben an das verbundene Bluetooth-Gerät. Auf dem Handy zeigt der Dienst einen eigenen Mauszeiger und macht aus Klicks Berührungen.\n\nSolange der Dienst an ist, sieht er alle Tastendrücke angeschlossener Tastaturen. Er speichert sie nicht und schickt sie nur an das verbundene Gerät, solange die Tastatur gefangen ist. Bildschirminhalte liest er nicht.</string>
++    <string name="mouse_trap_accessibility_description">Fängt Maus und Tastatur, die am Handy angeschlossen sind, und schickt ihre Eingaben an das verbundene Bluetooth-Gerät. Auf dem Handy zeigt der Dienst einen eigenen Mauszeiger und macht aus Klicks Berührungen.\n\nSolange der Dienst an ist, sieht er alle Tastendrücke angeschlossener Tastaturen. Er speichert sie nicht und schickt sie nur an das verbundene Gerät, solange die Tastatur gefangen ist. Den Bildschirminhalt schaut er nur an, um Eingabefelder und die Bildschirmtastatur zu erkennen, und speichert oder verschickt ihn nicht.</string>
+     <string name="mouse_trap_accessibility_label">Mouse Trap</string>
+ </resources>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 5778c9b..1675227 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -309,9 +309,9 @@
+     <string name="mouse_trap_reset">Reset to defaults</string>
+     <string name="mouse_trap_phone_pointer">Pointer on the phone</string>
+     <string name="mouse_trap_phone_pointer_switch">Always capture the mouse and show an own pointer</string>
+-    <string name="mouse_trap_phone_pointer_description">Left click taps, right click presses and holds, the wheel swipes, the middle button goes to the home screen. Turn this off if you need the on-screen keyboard while a mouse is attached.</string>
++    <string name="mouse_trap_phone_pointer_description">Left click taps, right click presses and holds, the wheel swipes, the middle button goes to the home screen. While the on-screen keyboard is open, Android\'s own arrow can show up too.</string>
+     <string name="mouse_trap_service_off">Turn on \"Mouse Trap\" in the accessibility settings first.</string>
+     <string name="mouse_trap_open_accessibility">Open accessibility settings</string>
+-    <string name="mouse_trap_accessibility_description">Captures the mouse and keyboard attached to the phone and sends their input to the connected Bluetooth device. On the phone, the service shows its own mouse pointer and turns clicks into touches.\n\nWhile it is on, the service sees all key presses of attached keyboards. It does not store them, and only sends them to the connected device while the keyboard is trapped. It does not read the content of the screen.</string>
++    <string name="mouse_trap_accessibility_description">Captures the mouse and keyboard attached to the phone and sends their input to the connected Bluetooth device. On the phone, the service shows its own mouse pointer and turns clicks into touches.\n\nWhile it is on, the service sees all key presses of attached keyboards. It does not store them, and only sends them to the connected device while the keyboard is trapped. It looks at the content of the screen only to notice text fields and the on-screen keyboard, and neither stores nor sends it.</string>
+     <string name="mouse_trap_accessibility_label">Mouse Trap</string>
+ </resources>
+diff --git a/app/src/main/res/xml/mouse_trap_accessibility_service.xml b/app/src/main/res/xml/mouse_trap_accessibility_service.xml
+index d29a4d6..2df7549 100644
+--- a/app/src/main/res/xml/mouse_trap_accessibility_service.xml
++++ b/app/src/main/res/xml/mouse_trap_accessibility_service.xml
+@@ -1,10 +1,11 @@
+ <?xml version="1.0" encoding="utf-8"?>
+-<!-- Only keys and gestures: the service neither listens to events of other apps nor reads their content. -->
++<!-- Reads the screen only to find out whether a click hits a text field and whether the on-screen keyboard is open. -->
+ <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
++    android:accessibilityEventTypes="typeViewFocused"
+     android:accessibilityFeedbackType="feedbackGeneric"
+-    android:accessibilityFlags="flagRequestFilterKeyEvents"
++    android:accessibilityFlags="flagRequestFilterKeyEvents|flagRetrieveInteractiveWindows"
+     android:canPerformGestures="true"
+     android:canRequestFilterKeyEvents="true"
+-    android:canRetrieveWindowContent="false"
++    android:canRetrieveWindowContent="true"
+     android:description="@string/mouse_trap_accessibility_description"
+     android:settingsActivity="com.atharok.btremote.presentation.activities.MainActivity" />
