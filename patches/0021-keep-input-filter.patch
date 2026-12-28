@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: holi <oliver@hinzmann.xyz>
+Date: Mon, 28 Dec 2026 18:14:59 +0100
+Subject: [PATCH] keep the input filter of android
+
+Starting and stopping to listen to the mouse could deadlock system_server, and
+the phone restarted. Now only the source changes, never whether there is one.
+
+diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt b/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
+index aa60801..f7087fd 100644
+--- a/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
++++ b/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
+@@ -71,6 +71,13 @@ private const val KEYBOARD_REQUEST_MILLIS = 700L
+ 
+ private const val SCROLL_STEP_DP = 90
+ 
++/**
++ * Listened to while the mouse isn't, because phones don't have it. Switching between no source and
++ * some source makes Android 16 rebuild its input filter. If the mouse moves meanwhile and
++ * magnification is available (Voice Access is enough), system_server deadlocks and the phone restarts.
++ */
++private const val UNUSED_SOURCE = InputDevice.SOURCE_ROTARY_ENCODER
++
+ /**
+  * The mouse trap as an accessibility service, so it works on top of every app.
+  *
+@@ -145,6 +152,7 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+             }
+         }
+         MouseTrapController.attach(this)
++        listenToMouse(false) // before the mouse is used, see UNUSED_SOURCE
+         refresh()
+     }
+ 
+@@ -445,8 +453,10 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+     /** While on, all mouse events go to [onMotionEvent] and not to the app below. */
+     private fun listenToMouse(listen: Boolean) {
+         isListeningToMouse = listen
++        val sources = if (listen) InputDevice.SOURCE_MOUSE else UNUSED_SOURCE
+         val info = serviceInfo ?: return // null while Android disconnects the service
+-        info.motionEventSources = if (listen) InputDevice.SOURCE_MOUSE else 0
++        if (info.motionEventSources == sources) return
++        info.motionEventSources = sources
+         serviceInfo = info
+     }
+ 
