@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: holi <oliver@hinzmann.xyz>
+Date: Mon, 28 Dec 2026 18:46:51 +0100
+Subject: [PATCH] open the keyboard next to a physical one
+
+Android hides the on-screen keyboard while a physical one is attached, which many
+mouse receivers count as. It is shown anyway while the own pointer uses it.
+
+diff --git a/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt b/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
+index f7087fd..a5d5333 100644
+--- a/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
++++ b/app/src/main/java/com/atharok/btremote/presentation/services/MouseTrapAccessibilityService.kt
+@@ -313,6 +313,8 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+     private fun enterKeyboardMode() {
+         if (isKeyboardMode) return
+         isKeyboardMode = true
++        // A mouse with a keyboard counts as a physical keyboard, and Android then hides the other one.
++        softKeyboardController.showMode = SHOW_MODE_IGNORE_HARD_KEYBOARD
+         refresh()
+         handler.postDelayed(keyboardCheckRunnable, KEYBOARD_OPEN_MILLIS)
+     }
+@@ -320,6 +322,7 @@ class MouseTrapAccessibilityService : AccessibilityService() {
+     private fun leaveKeyboardMode() {
+         if (!isKeyboardMode) return
+         isKeyboardMode = false
++        softKeyboardController.showMode = SHOW_MODE_AUTO // back to the user's setting
+         handler.removeCallbacks(keyboardCheckRunnable)
+         handler.removeCallbacks(requestKeyboardRunnable)
+     }
